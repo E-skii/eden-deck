@@ -1,0 +1,21 @@
+[package]
+name = "eden-deck"
+version = "0.1.0"
+edition = "2021"
+description = "Controller-friendly launcher and pause menu for the Eden emulator on Steam Deck"
+
+[dependencies]
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+libc = "0.2"
+sdl2 = { version = "0.37", features = ["use-pkgconfig"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+x11-dl = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

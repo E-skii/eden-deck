@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Eden Deck
+Comment=Controller-friendly launcher for Eden
+Exec=eden-deck
+Icon=eden-deck
+Categories=Game;
+Terminal=false

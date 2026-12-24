@@ -1,0 +1,605 @@
+//! Eden Deck: pick a game with the controller, press Select + Start for the dashboard.
+
+mod config;
+mod dashboard;
+mod gfx;
+mod home;
+mod hotkeys;
+mod input;
+mod process;
+mod settings;
+mod status;
+mod ui;
+
+use config::{Config, Game};
+use dashboard::{Choice, Dashboard, Tab, Tile, RECENT};
+use gfx::{Frame, Icon};
+use home::{DockButton, Focus, Home, HomeChoice};
+use hotkeys::Hotkey;
+use input::{Action, Input};
+use process::Eden;
+use sdl2::{event::Event, pixels::PixelFormatEnum, render::Canvas, video::Window, VideoSubsystem};
+use settings::SETTINGS;
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
+
+/// Time for Eden to get keyboard focus back before a shortcut is sent.
+const FOCUS_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Confirm {
+    Switch,
+    Exit,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Screen {
+    Home,
+    /// Eden is in front and the launcher has no window.
+    Game,
+    Dashboard { from_home: bool },
+}
+
+struct App {
+    games: Vec<Game>,
+    recent: Vec<PathBuf>,
+    config: Config,
+    eden: Option<Eden>,
+    /// The game Eden was started with; `None` when Eden was opened on its own.
+    playing: Option<PathBuf>,
+    /// What to start once Eden has closed: a game, or `Some(None)` for Eden on its own.
+    next: Option<Option<PathBuf>>,
+    /// Settings waiting for Eden to exit, because it rewrites its file on the way out.
+    pending: BTreeMap<usize, &'static str>,
+    ini: String,
+    dashboard: Dashboard,
+    screen: Screen,
+    home: Home,
+    /// A home screen action waiting for a second press.
+    confirm: Option<Confirm>,
+    hotkey: Option<(Hotkey, Instant)>,
+    message: Option<String>,
+}
+
+impl App {
+    fn new() -> Self {
+        let (config, message) = match Config::load() {
+            Ok(config) => (config, None),
+            Err(error) => (Config::default(), Some(error)),
+        };
+        Self {
+            games: config.scan_games(),
+            recent: config::load_recent(),
+            config,
+            eden: None,
+            playing: None,
+            next: None,
+            pending: BTreeMap::new(),
+            ini: String::new(),
+            dashboard: Dashboard::default(),
+            screen: Screen::Home,
+            home: Home::default(),
+            confirm: None,
+            hotkey: None,
+            message,
+        }
+    }
+
+    fn needs_window(&self) -> bool {
+        self.eden.is_none() || self.screen != Screen::Game
+    }
+
+    /// Games in home screen order: recently played first, then the rest by name.
+    fn shelf(&self) -> Vec<&Game> {
+        let mut shelf = self.recent_games();
+        shelf.extend(self.games.iter().filter(|g| !self.recent.contains(&g.path)));
+        shelf
+    }
+
+    /// Recent games that still exist.
+    fn recent_games(&self) -> Vec<&Game> {
+        self.recent.iter().filter_map(|p| self.games.iter().find(|g| &g.path == p)).collect()
+    }
+
+    fn is_playing(&self, game: &Path) -> bool {
+        self.eden.is_some() && self.playing.as_deref() == Some(game)
+    }
+
+    fn reload_ini(&mut self) {
+        self.ini = fs::read_to_string(self.config.eden_config_path()).unwrap_or_default();
+    }
+
+    /// Pauses any running game and shows the dashboard.
+    fn open_dashboard(&mut self, tab: Tab) {
+        if let Some(eden) = &self.eden {
+            if eden.closing() {
+                return;
+            }
+            eden.pause();
+        }
+        self.reload_ini();
+        self.hotkey = None;
+        self.message = None;
+        self.confirm = None;
+        self.screen = Screen::Dashboard { from_home: self.screen == Screen::Home };
+        self.dashboard.open(tab);
+    }
+
+    /// Back to wherever the dashboard was opened from.
+    fn close_dashboard(&mut self) {
+        match self.screen {
+            Screen::Dashboard { from_home: false } => self.resume(),
+            _ => self.go_home(),
+        }
+    }
+
+    fn resume(&mut self) {
+        match &self.eden {
+            Some(eden) => {
+                eden.resume();
+                self.screen = Screen::Game;
+            }
+            None => self.go_home(),
+        }
+    }
+
+    /// A running game stays paused while the home screen is up.
+    fn go_home(&mut self) {
+        self.screen = Screen::Home;
+        self.confirm = None;
+    }
+
+    fn launch(&mut self, game: Option<PathBuf>) {
+        self.save_pending();
+        let Some(program) = self.config.find_eden() else {
+            self.message = Some("Eden not found. Put its AppImage in ~/Applications or set it in config.toml.".into());
+            return;
+        };
+        match Eden::launch(&program, game.as_deref()) {
+            Ok(running) => {
+                if let Some(game) = &game {
+                    config::remember(&mut self.recent, game);
+                }
+                self.eden = Some(running);
+                self.playing = game;
+                self.screen = Screen::Game;
+                self.home = Home::default();
+            }
+            Err(error) => self.message = Some(format!("Could not start Eden: {error}")),
+        }
+    }
+
+    /// Close the running game, then start `next` if there is one.
+    fn switch_to(&mut self, next: Option<Option<PathBuf>>) {
+        self.screen = if next.is_some() { Screen::Game } else { Screen::Home };
+        self.next = next;
+        self.confirm = None;
+        if let Some(eden) = &mut self.eden {
+            eden.close();
+        }
+    }
+
+    fn save_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let changes: Vec<_> = self.pending.iter().map(|(&i, &v)| (i, v)).collect();
+        match settings::save(&self.config.eden_config_path(), &changes) {
+            Ok(()) => self.pending.clear(),
+            Err(error) => self.message = Some(format!("Could not save Eden settings: {error}")),
+        }
+    }
+
+    /// Returns false when the launcher should exit.
+    fn handle(&mut self, action: Action) -> bool {
+        match (self.screen, action) {
+            (Screen::Dashboard { .. }, Action::Menu) => self.close_dashboard(),
+            (_, Action::Menu) => self.open_dashboard(Tab::Quick),
+            (Screen::Dashboard { .. }, _) => return self.handle_dashboard(action),
+            (Screen::Home, _) => return self.handle_home(action),
+            (Screen::Game, _) if self.eden.is_none() => self.go_home(),
+            (Screen::Game, _) => {} // the controller belongs to the game
+        }
+        true
+    }
+
+    /// Returns false when the launcher should exit.
+    fn handle_home(&mut self, action: Action) -> bool {
+        if self.eden.as_ref().is_some_and(Eden::closing) {
+            return true;
+        }
+        if action == Action::Cancel {
+            if self.confirm.is_some() {
+                self.confirm = None;
+            } else if self.home.library {
+                self.home.library = false;
+            } else if self.eden.is_some() {
+                self.resume();
+            }
+            return true;
+        }
+        if action != Action::Accept {
+            self.confirm = None;
+        }
+        let playing = self.eden.is_some();
+        match self.home.handle(action, self.games.len(), playing) {
+            Some(HomeChoice::Settings) => self.open_dashboard(Tab::Settings),
+            Some(HomeChoice::Dock(button)) => match button {
+                DockButton::Library => {
+                    self.home.library = true;
+                    self.home.focus = Focus::Games;
+                }
+                DockButton::OpenEden => self.launch(None),
+                DockButton::Rescan => self.rescan(),
+                DockButton::Exit => {
+                    if !playing || self.confirm == Some(Confirm::Exit) {
+                        return false;
+                    }
+                    self.confirm = Some(Confirm::Exit);
+                }
+            },
+            Some(HomeChoice::Game(position)) => {
+                let Some(path) = self.shelf().get(position).map(|g| g.path.clone()) else { return true };
+                if self.is_playing(&path) {
+                    self.resume();
+                } else if !playing {
+                    self.message = None;
+                    self.launch(Some(path));
+                } else if self.confirm == Some(Confirm::Switch) {
+                    self.switch_to(Some(Some(path)));
+                } else {
+                    self.confirm = Some(Confirm::Switch);
+                }
+            }
+            None => {}
+        }
+        true
+    }
+
+    fn rescan(&mut self) {
+        self.games = self.config.scan_games();
+        self.home = Home::default();
+        self.go_home();
+        self.message = Some(format!("Found {} games", self.games.len()));
+    }
+
+    fn handle_dashboard(&mut self, action: Action) -> bool {
+        let playing = self.eden.is_some();
+        let recent: Vec<PathBuf> = self.recent_games().iter().map(|g| g.path.clone()).collect();
+        let current = self.playing.clone();
+        let needs_confirm = |choice| {
+            playing && match choice {
+                Choice::ApplyAndRestart | Choice::Tile(Tile::CloseGame | Tile::Restart | Tile::Exit) => true,
+                Choice::Tile(Tile::Recent(i)) => recent.get(i) != current.as_ref(),
+                _ => false,
+            }
+        };
+        let Some(choice) = self.dashboard.handle(action, playing, recent.len(), needs_confirm) else { return true };
+        match choice {
+            Choice::Close => self.close_dashboard(),
+            Choice::Change { setting, forward } => self.change(setting, forward),
+            Choice::ApplyAndRestart => self.switch_to(Some(self.playing.clone())),
+            Choice::Tile(tile) => match tile {
+                Tile::Resume => self.resume(),
+                Tile::Home => self.go_home(),
+                Tile::Settings => self.dashboard.open(Tab::Settings),
+                Tile::CloseGame => self.switch_to(None),
+                Tile::Restart => self.switch_to(Some(self.playing.clone())),
+                Tile::Live(key) => {
+                    self.resume();
+                    self.hotkey = Some((key, Instant::now() + FOCUS_DELAY));
+                }
+                Tile::OpenEden => self.launch(None),
+                Tile::Rescan => self.rescan(),
+                Tile::Exit => return false,
+                Tile::Recent(i) => {
+                    if let Some(path) = recent.get(i).cloned() {
+                        if self.is_playing(&path) {
+                            self.resume();
+                        } else if playing {
+                            self.switch_to(Some(Some(path)));
+                        } else {
+                            self.launch(Some(path));
+                        }
+                    }
+                }
+            },
+        }
+        true
+    }
+
+    fn value(&self, setting: usize) -> &str {
+        self.pending.get(&setting).copied().unwrap_or_else(|| SETTINGS[setting].read(&self.ini))
+    }
+
+    fn change(&mut self, setting: usize, forward: bool) {
+        if self.ini.is_empty() {
+            self.message = Some("No Eden settings file yet. Open Eden once, close it, then try again.".into());
+            return;
+        }
+        let value = SETTINGS[setting].step(self.value(setting), forward);
+        if value != self.value(setting) {
+            self.pending.insert(setting, value);
+            if self.eden.is_none() {
+                self.save_pending();
+                self.reload_ini();
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some((key, at)) = self.hotkey {
+            if Instant::now() >= at {
+                self.hotkey = None;
+                if let Err(error) = key.send() {
+                    self.message = Some(format!("Could not send the shortcut: {error}"));
+                    eprintln!("shortcut failed: {error}");
+                }
+            }
+        }
+        let Some(status) = self.eden.as_mut().and_then(Eden::poll) else { return };
+        let asked = self.eden.as_ref().is_some_and(Eden::closing);
+        self.eden = None;
+        self.playing = None;
+        self.hotkey = None;
+        self.go_home();
+        // Eden may have cached new game icons while it was running.
+        for game in &mut self.games {
+            game.art = config::find_art(&game.path);
+        }
+        self.message = (!status.success() && !asked).then(|| format!("Eden closed unexpectedly ({status})."));
+        self.save_pending();
+        if let Some(next) = self.next.take() {
+            self.launch(next);
+        }
+    }
+
+    fn cards(&self) -> Vec<ui::Card> {
+        let closing = self.eden.as_ref().is_some_and(Eden::closing);
+        self.shelf()
+            .iter()
+            .map(|game| ui::Card {
+                title: game.title.clone(),
+                note: match () {
+                    _ if self.is_playing(&game.path) && !closing => "Paused. Press A to resume",
+                    _ if self.recent.first() == Some(&game.path) => "Last played",
+                    _ => "",
+                }
+                .into(),
+                art: game.art.clone(),
+            })
+            .collect()
+    }
+
+    fn home_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
+        let cards = self.cards();
+        let selected = self.home.selected.min(cards.len().saturating_sub(1));
+        let note = match self.confirm {
+            Some(Confirm::Switch) => Some("Press A again to close the paused game. Unsaved progress is lost.".into()),
+            Some(Confirm::Exit) => Some("Press A again to exit. Unsaved progress is lost.".into()),
+            None if self.eden.as_ref().is_some_and(Eden::closing) => Some("Closing...".to_string()),
+            None => None,
+        };
+        let mut hints = vec![("A", "Select"), ("Y", "Settings")];
+        if self.home.library {
+            hints.push(("B", "Back"));
+        } else if self.eden.is_some() {
+            hints.push(("B", "Resume"));
+        }
+        hints.push(("SELECT + START", "Quick access"));
+        let settings_focused = self.home.focus == Focus::Settings;
+        let screen = if self.home.library {
+            ui::Screen::Library { cards, selected, settings_focused }
+        } else {
+            let focus = match self.home.focus {
+                Focus::Settings => ui::Focus::Settings,
+                Focus::Dock(i) => ui::Focus::Dock(i),
+                Focus::Games if cards.is_empty() => ui::Focus::Dock(0),
+                Focus::Games => ui::Focus::Card,
+            };
+            let dock = home::dock(self.eden.is_some())
+                .iter()
+                .map(|button| match button {
+                    DockButton::Library => (Icon::Grid, "All games".into()),
+                    DockButton::OpenEden => (Icon::Window, "Open Eden".into()),
+                    DockButton::Rescan => (Icon::Refresh, "Rescan".into()),
+                    DockButton::Exit => (Icon::Power, "Exit".into()),
+                })
+                .collect();
+            ui::Screen::Home { cards, selected, focus, dock }
+        };
+        (screen, note, hints)
+    }
+
+    fn panel_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
+        let playing = self.eden.is_some();
+        let game = self.playing.as_ref().and_then(|p| self.games.iter().find(|g| &g.path == p));
+        let selected = self.dashboard.selected;
+        let (panel, note, hints) = match self.dashboard.tab {
+            Tab::Quick => {
+                let recent = self.recent_games();
+                let mut index = 0;
+                let rows = dashboard::rows(playing, recent.len().min(RECENT))
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|tile| {
+                                let warning = self.dashboard.confirming && index == selected;
+                                index += 1;
+                                let (label, icon) = match tile {
+                                    Tile::Resume => ("Resume", Icon::Play),
+                                    Tile::Home => ("Home", Icon::Home),
+                                    Tile::Settings => ("Settings", Icon::Gear),
+                                    Tile::CloseGame => ("Quit game", Icon::Close),
+                                    Tile::Restart => ("Restart", Icon::Restart),
+                                    Tile::Exit => ("Exit app", Icon::Power),
+                                    Tile::OpenEden => ("Open Eden", Icon::Window),
+                                    Tile::Rescan => ("Rescan", Icon::Refresh),
+                                    Tile::Live(Hotkey::Screenshot) => ("Screenshot", Icon::Camera),
+                                    Tile::Live(Hotkey::Docked) => ("Dock mode", Icon::Dock),
+                                    Tile::Live(Hotkey::Filter) => ("Next filter", Icon::Filter),
+                                    Tile::Live(Hotkey::GpuMode) => ("GPU mode", Icon::Chip),
+                                    Tile::Live(Hotkey::SpeedLimit) => ("Speed limit", Icon::Gauge),
+                                    Tile::Live(Hotkey::Mute) => ("Mute", Icon::Mute),
+                                    Tile::Live(Hotkey::VolumeDown) => ("Volume -", Icon::VolumeDown),
+                                    Tile::Live(Hotkey::VolumeUp) => ("Volume +", Icon::VolumeUp),
+                                    Tile::Recent(r) => {
+                                        return ui::Tile {
+                                            label: recent[r].title.clone(),
+                                            icon: None,
+                                            art: recent[r].art.clone(),
+                                            warning,
+                                        }
+                                    }
+                                };
+                                let label = if warning { "Confirm?" } else { label };
+                                ui::Tile { label: label.into(), icon: Some(icon), art: None, warning }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let note = self.dashboard.confirming.then(|| "Press A again. Unsaved progress is lost.".to_string());
+                (ui::Panel::Quick { rows, selected }, note, vec![("A", "Select"), ("B", "Back")])
+            }
+            Tab::Settings => {
+                let rows = SETTINGS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let known = !self.ini.is_empty();
+                        ui::Row {
+                            label: s.label.into(),
+                            value: if known { s.shown(self.value(i)) } else { "-".into() },
+                            position: if known { s.position(self.value(i)) } else { None },
+                            changed: self.pending.contains_key(&i),
+                        }
+                    })
+                    .collect();
+                let apply = playing.then(|| {
+                    let label = if self.dashboard.confirming { "Press A again to restart" } else { "Apply and restart game" };
+                    label.to_string()
+                });
+                let note = self.dashboard.confirming.then(|| "Unsaved progress is lost.".to_string());
+                let hint = if playing { "Applies at next launch" } else { "Saved automatically" };
+                let panel = ui::Panel::Settings { rows, apply, selected, warning: self.dashboard.confirming };
+                (panel, note, vec![("B", "Back"), ("< >", hint)])
+            }
+        };
+        let (heading, subtitle) = match (playing, game) {
+            (true, Some(game)) => (game.title.clone(), "Game paused"),
+            (true, None) => ("Eden".into(), "Paused"),
+            _ => ("Eden Deck".into(), "Nothing is running"),
+        };
+        let art = game.and_then(|g| g.art.clone());
+        (ui::Screen::Panel { heading, subtitle: subtitle.into(), art, panel }, note, hints)
+    }
+
+    fn view(&self) -> ui::View {
+        let (screen, note, hints) = match self.screen {
+            Screen::Dashboard { .. } => self.panel_view(),
+            _ => self.home_view(),
+        };
+        ui::View {
+            clock: status::clock(),
+            battery: status::battery(),
+            message: self.message.clone().or(note),
+            screen,
+            hints,
+        }
+    }
+}
+
+fn open_window(video: &VideoSubsystem) -> Result<Canvas<Window>, String> {
+    let mut window = video
+        .window("Eden Deck", 1280, 800)
+        .fullscreen_desktop()
+        .build()
+        .map_err(|e| e.to_string())?;
+    window.raise();
+    window.into_canvas().build().map_err(|e| e.to_string())
+}
+
+fn present(canvas: &mut Canvas<Window>, frame: &Frame) -> Result<(), String> {
+    let textures = canvas.texture_creator();
+    let mut texture = textures
+        .create_texture_streaming(PixelFormatEnum::ARGB8888, frame.width as u32, frame.height as u32)
+        .map_err(|e| e.to_string())?;
+    // SAFETY: viewing `u32` pixels as bytes; same allocation, four times the length.
+    let bytes = unsafe { std::slice::from_raw_parts(frame.pixels.as_ptr().cast::<u8>(), frame.pixels.len() * 4) };
+    texture.update(None, bytes, frame.width * 4).map_err(|e| e.to_string())?;
+    canvas.copy(&texture, None, None)?;
+    canvas.present();
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    // Without this SDL ignores the controller while Eden has focus.
+    sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
+    let sdl = sdl2::init()?;
+    let video = sdl.video()?;
+    let controllers = sdl.game_controller()?;
+    let mut events = sdl.event_pump()?;
+    let mut painter = ui::Painter::new();
+    let mut pads = Vec::new();
+    let mut input = Input::default();
+    let mut app = App::new();
+    let mut canvas: Option<Canvas<Window>> = None;
+    let mut drawn: Option<ui::View> = None;
+    let mut animating = false;
+    let mut last_draw = Instant::now();
+
+    'running: loop {
+        app.tick();
+        match (app.needs_window(), canvas.is_some()) {
+            (true, false) => {
+                canvas = Some(open_window(&video)?);
+                drawn = None;
+                painter.reset();
+            }
+            (false, true) => canvas = None,
+            _ => {}
+        }
+        if let Some(canvas) = &mut canvas {
+            let view = app.view();
+            if animating || drawn.as_ref() != Some(&view) {
+                let dt = if animating { last_draw.elapsed().as_secs_f32().min(0.05) } else { 0.016 };
+                last_draw = Instant::now();
+                let (width, height) = canvas.output_size()?;
+                let mut frame = Frame::new(width as usize, height as usize);
+                animating = painter.draw(&mut frame, &view, dt);
+                present(canvas, &frame)?;
+                drawn = Some(view);
+            }
+        } else {
+            animating = false;
+        }
+
+        let first = events.wait_event_timeout(if animating { 4 } else { 100 });
+        let rest: Vec<Event> = events.poll_iter().collect();
+        for event in first.into_iter().chain(rest) {
+            match event {
+                Event::Quit { .. } => break 'running,
+                Event::Window { .. } => drawn = None,
+                Event::ControllerDeviceAdded { which, .. } => match controllers.open(which) {
+                    Ok(pad) => pads.push(pad),
+                    Err(error) => eprintln!("could not open controller: {error}"),
+                },
+                _ => {}
+            }
+            if let Some(action) = input.translate(&event) {
+                let had_window = app.needs_window();
+                if !app.handle(action) {
+                    break 'running;
+                }
+                if had_window != app.needs_window() {
+                    input.clear_pending();
+                }
+            }
+        }
+    }
+
+    if let Some(eden) = app.eden.take() {
+        eden.shutdown();
+    }
+    app.save_pending();
+    Ok(())
+}

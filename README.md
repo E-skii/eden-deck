@@ -1,2 +1,64 @@
-# eden-deck
-Controller-friendly Steam Deck front end for the Eden emulator
+# Eden Deck
+
+A small controller-driven front end for the [Eden](https://git.eden-emu.dev/eden-emu/eden) emulator, made for Steam Deck.
+
+Opening the app shows a console-style home screen: a row of games (recent first), a dock with
+**All games**, **Open Eden**, **Rescan** and **Exit**, and a **Settings** button in the corner
+(or press **Y**). Press **A** to play. In game, **Select + Start** pauses and slides in Quick
+Access. **Home** there returns to your games with the current one still paused.
+
+The interface is drawn in software and uses the Inter typeface (see `assets/FONT-LICENSE.txt`).
+
+Artwork comes from an image with the same name as the game (beside it, or in
+`~/.config/eden-deck/covers/`), otherwise from Eden's icon cache when the file name contains the
+title ID, such as `[0100000000001000]`. Games without art show their initial.
+
+- **Quick Access:** resume, quit, restart, screenshot, dock/undock, scaling filter, GPU mode,
+  speed limit, mute, volume, and recently played games.
+- **Settings:** resolution, console mode, filter, anti-aliasing, V-Sync, GPU accuracy, async
+  shaders, speed limit and volume. These apply the next time a game starts.
+
+Quick Access sends Eden's **default** keyboard shortcuts, so rebinding them in Eden breaks those
+tiles. Settings are written to `~/.config/eden/qt-config.ini`; the original is kept beside it as
+`qt-config.ini.eden-deck.bak`. A game's own per-game settings in Eden take priority.
+
+## Set up on the Deck
+
+1. Set up Eden on its own first (keys, firmware, controller) and check a game runs.
+2. Put the Eden AppImage in `~/Applications` and games in `~/Emulation/roms/switch`
+   (the EmuDeck layout; SD cards with the same folders are found too).
+3. Make `eden-deck-x86_64.AppImage` executable.
+4. In Desktop Mode, use Steam > Add a Non-Steam Game, then run it from Gaming Mode.
+   Choose a gamepad controller layout.
+
+## Other locations
+
+Optional, in `~/.config/eden-deck/config.toml`:
+
+```toml
+eden = "~/Applications/Eden.AppImage"
+game_dirs = ["/run/media/deck/MyCard/switch"]
+eden_config = "~/.config/eden/qt-config.ini"
+```
+
+## Build
+
+Needs Rust, pkg-config and the SDL2 development package.
+
+```sh
+cargo run --release
+```
+
+Pushing this folder to GitHub as its own repository builds the AppImage
+(Actions > latest run > `eden-deck-appimage`).
+
+## Controls
+
+| Controller | Keyboard | Action |
+| --- | --- | --- |
+| Select + Start | F1 | Open / close dashboard |
+| D-pad, left stick | Arrows | Move, change a setting |
+| L1 / R1 | Page Up / Down | Switch tab; jump along games |
+| Y | F2 | Settings |
+| A | Enter | Choose |
+| B | Esc | Back |

@@ -1,0 +1,36 @@
+name: AppImage
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libsdl2-dev pkg-config
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Package
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          LDAI_OUTPUT: eden-deck-x86_64.AppImage
+          OUTPUT: eden-deck-x86_64.AppImage
+        run: |
+          curl -fsSLO https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+          ./linuxdeploy-x86_64.AppImage --appdir AppDir \
+            --executable target/release/eden-deck \
+            --desktop-file packaging/eden-deck.desktop \
+            --icon-file packaging/eden-deck.svg \
+            --output appimage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eden-deck-appimage
+          path: eden-deck-x86_64.AppImage
+          if-no-files-found: error

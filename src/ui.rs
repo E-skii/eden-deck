@@ -1,0 +1,538 @@
+//! The console look. `View` is plain data describing a screen; `Painter` draws it,
+//! easing focus and scrolling towards where the view says they should be.
+
+use crate::{
+    gfx::{Color, Fonts, Frame, Icon, Picture, Rect, Weight},
+    home::LIBRARY_COLUMNS,
+};
+use std::{collections::HashMap, path::PathBuf};
+
+const TEXT: Color = Color::rgb(244, 245, 250);
+const MUTED: Color = Color::rgb(160, 165, 185);
+const ACCENT: Color = Color::rgb(124, 104, 255);
+const ACCENT_2: Color = Color::rgb(46, 211, 214);
+const DANGER: Color = Color::rgb(224, 68, 92);
+const PANEL: Color = Color::rgb(17, 19, 29);
+const CARD: Color = Color(255, 255, 255, 18);
+const EDGE: Color = Color(255, 255, 255, 26);
+const PLACEHOLDERS: [(Color, Color); 6] = [
+    (Color::rgb(122, 92, 255), Color::rgb(45, 30, 110)),
+    (Color::rgb(30, 170, 190), Color::rgb(12, 58, 86)),
+    (Color::rgb(230, 80, 130), Color::rgb(92, 24, 70)),
+    (Color::rgb(60, 185, 120), Color::rgb(14, 72, 62)),
+    (Color::rgb(245, 150, 60), Color::rgb(110, 44, 30)),
+    (Color::rgb(80, 130, 245), Color::rgb(24, 40, 110)),
+];
+
+#[derive(PartialEq, Clone)]
+pub struct Card {
+    pub title: String,
+    pub note: String,
+    pub art: Option<PathBuf>,
+}
+
+#[derive(PartialEq, Clone)]
+pub enum Focus {
+    Card,
+    Dock(usize),
+    Settings,
+}
+
+#[derive(PartialEq, Clone)]
+pub struct Tile {
+    pub label: String,
+    pub icon: Option<Icon>,
+    pub art: Option<PathBuf>,
+    pub warning: bool,
+}
+
+#[derive(PartialEq, Clone)]
+pub struct Row {
+    pub label: String,
+    pub value: String,
+    /// Position among the choices: (index, count).
+    pub position: Option<(usize, usize)>,
+    pub changed: bool,
+}
+
+#[derive(PartialEq, Clone)]
+pub enum Panel {
+    Quick { rows: Vec<Vec<Tile>>, selected: usize },
+    Settings { rows: Vec<Row>, apply: Option<String>, selected: usize, warning: bool },
+}
+
+#[derive(PartialEq, Clone)]
+pub enum Screen {
+    Home { cards: Vec<Card>, selected: usize, focus: Focus, dock: Vec<(Icon, String)> },
+    Library { cards: Vec<Card>, selected: usize, settings_focused: bool },
+    /// The slide-in quick access and settings panel, over the current game's artwork.
+    Panel { heading: String, subtitle: String, art: Option<PathBuf>, panel: Panel },
+}
+
+#[derive(PartialEq, Clone)]
+pub struct View {
+    pub clock: String,
+    pub battery: Option<u8>,
+    pub message: Option<String>,
+    pub screen: Screen,
+    /// (button, what it does)
+    pub hints: Vec<(&'static str, &'static str)>,
+}
+
+#[derive(Default)]
+struct Motion {
+    scroll: f32,
+    /// Focus ring rectangle as it glides between items.
+    ring: Option<[f32; 4]>,
+    panel: f32,
+    moving: bool,
+}
+
+impl Motion {
+    fn ease(&mut self, value: f32, target: f32, dt: f32) -> f32 {
+        let next = target + (value - target) * (-dt * 18.0).exp();
+        if (next - target).abs() < 0.4 {
+            target
+        } else {
+            self.moving = true;
+            next
+        }
+    }
+
+    fn ring(&mut self, target: Rect, dt: f32) -> Rect {
+        let goal = [target.x, target.y, target.w, target.h];
+        let mut now = self.ring.unwrap_or(goal);
+        for (value, goal) in now.iter_mut().zip(goal) {
+            *value = self.ease(*value, goal, dt);
+        }
+        self.ring = Some(now);
+        Rect::new(now[0], now[1], now[2], now[3])
+    }
+}
+
+#[derive(Default)]
+struct Art {
+    pictures: HashMap<PathBuf, Option<Picture>>,
+    /// Full-screen backdrop, reused until the artwork behind it changes.
+    backdrop: Option<(Option<PathBuf>, String, usize, Vec<u32>)>,
+}
+
+impl Art {
+    fn get(&mut self, path: Option<&PathBuf>) -> Option<&Picture> {
+        let path = path?;
+        self.pictures.entry(path.clone()).or_insert_with(|| Picture::load(path)).as_ref()
+    }
+
+    /// A dark wash coloured by the artwork (or the placeholder colour for `title`).
+    fn backdrop(&mut self, f: &mut Frame, path: Option<&PathBuf>, title: &str) {
+        if let Some((p, t, width, pixels)) = &self.backdrop {
+            if p.as_ref() == path && t == title && *width == f.width && pixels.len() == f.pixels.len() {
+                f.pixels.copy_from_slice(pixels);
+                return;
+            }
+        }
+        let all = f.everything();
+        f.fill(all, 0.0, Color::rgb(10, 11, 18));
+        let wash = match self.get(path) {
+            Some(picture) => picture.blurred(),
+            None => Picture::solid(placeholder(title).0),
+        };
+        f.picture(&wash, all, 0.0, 0.55);
+        f.gradient(all, 0.0, Color(8, 9, 15, 70), Color(8, 9, 15, 245));
+        self.backdrop = Some((path.cloned(), title.to_string(), f.width, f.pixels.clone()));
+    }
+
+    /// Game artwork, or a coloured tile with the initial.
+    fn cover(&mut self, f: &mut Frame, fonts: &mut Fonts, card: (&str, Option<&PathBuf>), r: Rect, radius: f32) {
+        let (title, path) = card;
+        if let Some(picture) = self.get(path) {
+            f.picture(picture, r, radius, 1.0);
+        } else {
+            let (top, bottom) = placeholder(title);
+            f.gradient(r, radius, top, bottom);
+            let initial: String = title.chars().take(1).flat_map(char::to_uppercase).collect();
+            let size = r.h * 0.46;
+            let width = Frame::measure(fonts, &initial, size, Weight::Bold);
+            f.text(fonts, &initial, r.x + (r.w - width) / 2.0, r.y + r.h * 0.27, size, Weight::Bold, TEXT.alpha(0.92), r.w);
+        }
+        f.ring(r, radius, 1.5, EDGE);
+    }
+}
+
+fn placeholder(title: &str) -> (Color, Color) {
+    PLACEHOLDERS[title.bytes().map(usize::from).sum::<usize>() % PLACEHOLDERS.len()]
+}
+
+fn focus_ring(f: &mut Frame, r: Rect, radius: f32) {
+    f.glow(r.grow(4.0), radius + 4.0, 22.0, ACCENT.alpha(0.75));
+    f.ring(r.grow(6.0), radius + 6.0, 3.5, ACCENT_2.mix(TEXT, 0.35));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn centered(f: &mut Frame, fonts: &mut Fonts, text: &str, r: Rect, y: f32, size: f32, weight: Weight, color: Color) {
+    let width = Frame::measure(fonts, text, size, weight).min(r.w);
+    f.text(fonts, text, r.x + (r.w - width) / 2.0, y, size, weight, color, r.w);
+}
+
+pub struct Painter {
+    fonts: Fonts,
+    art: Art,
+    motion: Motion,
+    /// Which kind of screen was drawn last, to restart animations on change.
+    last: u8,
+}
+
+impl Painter {
+    pub fn new() -> Self {
+        Self { fonts: Fonts::new(), art: Art::default(), motion: Motion::default(), last: 0 }
+    }
+
+    /// Restarts animations, e.g. when the window reopens.
+    pub fn reset(&mut self) {
+        self.last = 0;
+    }
+
+    /// Draws the view and returns true while something is still moving.
+    pub fn draw(&mut self, f: &mut Frame, view: &View, dt: f32) -> bool {
+        let kind = match &view.screen {
+            Screen::Home { .. } => 1,
+            Screen::Library { .. } => 2,
+            Screen::Panel { .. } => 3,
+        };
+        if kind != self.last {
+            self.motion = Motion::default();
+            self.last = kind;
+        }
+        self.motion.moving = false;
+        match &view.screen {
+            Screen::Home { cards, selected, focus, dock } => self.home(f, cards, *selected, focus, dock, dt),
+            Screen::Library { cards, selected, settings_focused } => {
+                self.library(f, cards, *selected, *settings_focused, dt)
+            }
+            Screen::Panel { heading, subtitle, art, panel } => self.panel(f, heading, subtitle, art.as_ref(), panel, dt),
+        }
+        let in_panel = kind == 3;
+        self.status(f, view, matches!(&view.screen, Screen::Home { focus: Focus::Settings, .. }
+            | Screen::Library { settings_focused: true, .. }), in_panel);
+        self.footer(f, view, in_panel);
+        self.motion.moving
+    }
+
+    fn status(&mut self, f: &mut Frame, view: &View, settings_focused: bool, in_panel: bool) {
+        let fonts = &mut self.fonts;
+        let mut right = 1224.0;
+        if !in_panel {
+            let button = Rect::new(right - 52.0, 30.0, 52.0, 52.0);
+            f.fill(button, 26.0, if settings_focused { ACCENT } else { CARD });
+            f.ring(button, 26.0, 1.5, EDGE);
+            if settings_focused {
+                focus_ring(f, button, 26.0);
+                let width = Frame::measure(fonts, "Settings", 15.0, Weight::Medium);
+                f.text(fonts, "Settings", button.x + 26.0 - width / 2.0, 92.0, 15.0, Weight::Medium, TEXT, 120.0);
+            }
+            f.icon(Icon::Gear, button.center(), 26.0, TEXT);
+            right = button.x - 24.0;
+        } else {
+            // The panel covers the right side, so the clock moves left.
+            let width = Frame::measure(fonts, &view.clock, 22.0, Weight::Medium);
+            right = 56.0 + width + if view.battery.is_some() { 92.0 } else { 0.0 };
+        }
+        let width = Frame::measure(fonts, &view.clock, 22.0, Weight::Medium);
+        f.text(fonts, &view.clock, right - width, 45.0, 22.0, Weight::Medium, TEXT, width + 2.0);
+        if let Some(level) = view.battery {
+            let x = right - width - 56.0;
+            f.ring(Rect::new(x, 47.0, 34.0, 18.0), 5.0, 2.0, TEXT.alpha(0.8));
+            f.fill(Rect::new(x + 35.0, 52.0, 3.0, 8.0), 1.5, TEXT.alpha(0.8));
+            let color = if level <= 20 { DANGER } else { ACCENT_2 };
+            f.fill(Rect::new(x + 4.0, 51.0, 26.0 * f32::from(level.min(100)) / 100.0, 10.0), 2.0, color);
+        }
+    }
+
+    /// Controller button prompts along the bottom.
+    fn footer(&mut self, f: &mut Frame, view: &View, in_panel: bool) {
+        let fonts = &mut self.fonts;
+        let mut x = if in_panel { 56.0 } else { 1224.0 };
+        let widths: Vec<(f32, f32)> = view
+            .hints
+            .iter()
+            .map(|(button, action)| {
+                let badge = (Frame::measure(fonts, button, 14.0, Weight::Bold) + 16.0).max(28.0);
+                (badge, Frame::measure(fonts, action, 16.0, Weight::Medium))
+            })
+            .collect();
+        if !in_panel {
+            x -= widths.iter().map(|(b, a)| b + a + 34.0).sum::<f32>() - 26.0;
+        }
+        for ((button, action), (badge, width)) in view.hints.iter().zip(widths) {
+            f.fill(Rect::new(x, 752.0, badge, 28.0), 14.0, TEXT.alpha(0.9));
+            centered(f, fonts, button, Rect::new(x, 752.0, badge, 28.0), 758.0, 14.0, Weight::Bold, PANEL);
+            f.text(fonts, action, x + badge + 8.0, 757.0, 16.0, Weight::Medium, MUTED, width + 4.0);
+            x += badge + width + 34.0;
+        }
+        if let Some(message) = &view.message {
+            let limit = if in_panel { 540.0 } else { 900.0 };
+            let width = Frame::measure(fonts, message, 17.0, Weight::Medium).min(limit);
+            let pill = Rect::new(if in_panel { 56.0 } else { 640.0 - (width + 48.0) / 2.0 }, 690.0, width + 48.0, 44.0);
+            f.glow(pill, 22.0, 18.0, Color(0, 0, 0, 150));
+            f.fill(pill, 22.0, Color(38, 40, 58, 245));
+            f.ring(pill, 22.0, 1.5, ACCENT.alpha(0.8));
+            f.text(fonts, message, pill.x + 24.0, 702.0, 17.0, Weight::Medium, TEXT, limit);
+        }
+    }
+
+    fn home(&mut self, f: &mut Frame, cards: &[Card], selected: usize, focus: &Focus, dock: &[(Icon, String)], dt: f32) {
+        let current = cards.get(selected);
+        self.art.backdrop(f, current.and_then(|c| c.art.as_ref()), current.map_or("", |c| &c.title));
+        let fonts = &mut self.fonts;
+
+        // Brand mark
+        f.gradient(Rect::new(56.0, 38.0, 36.0, 36.0), 11.0, ACCENT, ACCENT_2);
+        f.icon(Icon::Play, (75.0, 56.0), 17.0, TEXT);
+        f.text(fonts, "Eden Deck", 104.0, 44.0, 22.0, Weight::Bold, TEXT, 200.0);
+
+        if let Some(card) = current {
+            f.text(fonts, &card.title, 72.0, 142.0, 46.0, Weight::Bold, TEXT, 1100.0);
+            let note = if card.note.is_empty() { "Ready to play" } else { &card.note };
+            f.circle((79.0, 211.0), 5.0, ACCENT_2);
+            f.text(fonts, note, 94.0, 202.0, 18.0, Weight::Medium, MUTED, 700.0);
+        } else {
+            f.text(fonts, "No games yet", 72.0, 250.0, 46.0, Weight::Bold, TEXT, 1100.0);
+            f.text(fonts, "Add games to ~/Emulation/roms/switch, then choose Rescan.", 72.0, 320.0, 20.0, Weight::Regular, MUTED, 1100.0);
+        }
+
+        // The selected tile is large; the row slides so it stays near the left.
+        const SMALL: f32 = 220.0;
+        const LARGE: f32 = 304.0;
+        const GAP: f32 = 22.0;
+        let scroll = self.motion.ease(self.motion.scroll, selected as f32 * (SMALL + GAP), dt);
+        self.motion.scroll = scroll;
+        let mut focused_rect = None;
+        for (i, card) in cards.iter().enumerate() {
+            // How "selected" this card currently looks, from 0 to 1.
+            let near = (1.0 - (scroll / (SMALL + GAP) - i as f32).abs()).clamp(0.0, 1.0);
+            let before = (i as f32 - scroll / (SMALL + GAP)).clamp(0.0, 1.0);
+            let x = 72.0 + i as f32 * (SMALL + GAP) - scroll + before * (LARGE - SMALL);
+            let side = SMALL + (LARGE - SMALL) * near;
+            if x > 1300.0 || x + side < -20.0 {
+                continue;
+            }
+            let r = Rect::new(x, 252.0, side, side);
+            f.glow(r, 20.0, 26.0, Color(0, 0, 0, 130));
+            self.art.cover(f, fonts, (&card.title, card.art.as_ref()), r, 20.0);
+            if i < selected {
+                f.fill(r, 20.0, Color(5, 6, 10, 110));
+            }
+            if i == selected {
+                focused_rect = Some(r);
+            }
+        }
+        if let (Some(r), Focus::Card) = (focused_rect, focus) {
+            focus_ring(f, r, 20.0);
+        }
+
+        // Dock
+        let spacing = 128.0;
+        let width = spacing * dock.len() as f32;
+        let tray = Rect::new(640.0 - width / 2.0 - 14.0, 588.0, width + 28.0, 88.0);
+        f.fill(tray, 44.0, CARD);
+        f.ring(tray, 44.0, 1.5, EDGE);
+        for (i, (icon, label)) in dock.iter().enumerate() {
+            let c = (640.0 - width / 2.0 + spacing * (i as f32 + 0.5), 632.0);
+            let focused = *focus == Focus::Dock(i);
+            let circle = Rect::new(c.0 - 30.0, c.1 - 30.0, 60.0, 60.0);
+            if focused {
+                focus_ring(f, circle, 30.0);
+                f.gradient(circle, 30.0, ACCENT, Color::rgb(88, 70, 210));
+                centered(f, fonts, label, Rect::new(c.0 - 100.0, 0.0, 200.0, 0.0), 690.0, 16.0, Weight::Medium, TEXT);
+            } else {
+                f.fill(circle, 30.0, CARD);
+            }
+            f.icon(*icon, c, 27.0, TEXT);
+        }
+    }
+
+    fn library(&mut self, f: &mut Frame, cards: &[Card], selected: usize, settings_focused: bool, dt: f32) {
+        let current = cards.get(selected);
+        self.art.backdrop(f, current.and_then(|c| c.art.as_ref()), current.map_or("", |c| &c.title));
+        let fonts = &mut self.fonts;
+        let gap = 24.0;
+        let side = (1168.0 - gap * (LIBRARY_COLUMNS as f32 - 1.0)) / LIBRARY_COLUMNS as f32;
+        let row_height = side + 58.0;
+        let first = (selected / LIBRARY_COLUMNS).saturating_sub(1);
+        let scroll = self.motion.ease(self.motion.scroll, first as f32 * row_height, dt);
+        self.motion.scroll = scroll;
+        let mut focused = None;
+        for (i, card) in cards.iter().enumerate() {
+            let x = 56.0 + (i % LIBRARY_COLUMNS) as f32 * (side + gap);
+            let y = 128.0 + (i / LIBRARY_COLUMNS) as f32 * row_height - scroll;
+            // Rows scrolled under the header or footer are not drawn.
+            if !(80.0..=730.0 - side).contains(&y) {
+                continue;
+            }
+            let r = Rect::new(x, y, side, side);
+            self.art.cover(f, fonts, (&card.title, card.art.as_ref()), r, 16.0);
+            let color = if i == selected { TEXT } else { MUTED };
+            centered(f, fonts, &card.title, Rect::new(x, y, side, 0.0), y + side + 14.0, 16.0, Weight::Medium, color);
+            if i == selected {
+                focused = Some(r);
+            }
+        }
+        if let (Some(target), false) = (focused, settings_focused) {
+            let r = self.motion.ring(target, dt);
+            focus_ring(f, r, 16.0);
+        }
+        f.text(fonts, "All games", 56.0, 40.0, 32.0, Weight::Bold, TEXT, 400.0);
+        let count = format!("{}", cards.len());
+        let x = 72.0 + Frame::measure(fonts, "All games", 32.0, Weight::Bold);
+        f.text(fonts, &count, x, 49.0, 22.0, Weight::Medium, MUTED, 80.0);
+    }
+
+    fn panel(&mut self, f: &mut Frame, heading: &str, subtitle: &str, art: Option<&PathBuf>, panel: &Panel, dt: f32) {
+        self.art.backdrop(f, art, heading);
+        let slide = self.motion.ease(self.motion.panel, 640.0, dt);
+        self.motion.panel = slide;
+        let offset = 640.0 - slide;
+        let fonts = &mut self.fonts;
+
+        // Left side: what is running.
+        let cover = Rect::new(56.0, 180.0, 300.0, 300.0);
+        f.glow(cover, 24.0, 40.0, Color(0, 0, 0, 170));
+        self.art.cover(f, fonts, (heading, art), cover, 24.0);
+        f.text(fonts, heading, 56.0, 508.0, 36.0, Weight::Bold, TEXT, 530.0);
+        f.text(fonts, subtitle, 56.0, 558.0, 18.0, Weight::Medium, MUTED, 530.0);
+
+        let sheet = Rect::new(640.0 + offset, -30.0, 690.0, 860.0);
+        f.glow(sheet, 30.0, 50.0, Color(0, 0, 0, 160));
+        f.fill(sheet, 30.0, PANEL.alpha(0.96));
+        f.ring(sheet, 30.0, 1.5, EDGE);
+        let left = 672.0 + offset;
+        let width = 576.0;
+
+        // Tab switcher
+        let quick = matches!(panel, Panel::Quick { .. });
+        f.fill(Rect::new(left, 32.0, width, 52.0), 26.0, CARD);
+        for (i, name) in ["Quick access", "Settings"].iter().enumerate() {
+            let tab = Rect::new(left + 4.0 + i as f32 * width / 2.0, 36.0, width / 2.0 - 8.0, 44.0);
+            let active = (i == 0) == quick;
+            if active {
+                f.gradient(tab, 22.0, ACCENT, Color::rgb(94, 76, 222));
+            }
+            centered(f, fonts, name, tab, 49.0, 18.0, Weight::Medium, if active { TEXT } else { MUTED });
+            // Shoulder button that switches to the other tab.
+            if !active {
+                let badge = Rect::new(if i == 0 { tab.x + 12.0 } else { tab.x + tab.w - 46.0 }, tab.y + 10.0, 34.0, 24.0);
+                f.ring(badge, 8.0, 1.5, MUTED);
+                centered(f, fonts, if i == 0 { "L1" } else { "R1" }, badge, badge.y + 5.0, 13.0, Weight::Bold, MUTED);
+            }
+        }
+
+        match panel {
+            Panel::Quick { rows, selected } => {
+                let mut y = 106.0;
+                let mut index = 0;
+                let mut focused = None;
+                for row in rows {
+                    let art_row = row.iter().any(|t| t.icon.is_none());
+                    let height = if art_row { 92.0 } else if row.len() == 1 { 68.0 } else { 80.0 };
+                    if art_row {
+                        y += 6.0;
+                        f.text(fonts, "Jump back in", left, y, 14.0, Weight::Medium, MUTED, 300.0);
+                        y += 24.0;
+                    }
+                    let columns = if art_row { 3 } else { row.len() };
+                    let w = (width - 10.0 * (columns as f32 - 1.0)) / columns as f32;
+                    for (column, tile) in row.iter().enumerate() {
+                        let r = Rect::new(left + column as f32 * (w + 10.0), y, w, height);
+                        let active = index == *selected;
+                        if tile.warning {
+                            f.fill(r, 18.0, DANGER);
+                        } else if active {
+                            f.gradient(r, 18.0, ACCENT, Color::rgb(88, 70, 210));
+                        } else {
+                            f.fill(r, 18.0, CARD);
+                            f.ring(r, 18.0, 1.0, EDGE);
+                        }
+                        match tile.icon {
+                            Some(icon) if row.len() == 1 => {
+                                let label_width = Frame::measure(fonts, &tile.label, 21.0, Weight::Medium);
+                                let x = r.x + (r.w - label_width - 36.0) / 2.0;
+                                f.icon(icon, (x + 10.0, r.y + height / 2.0), 24.0, TEXT);
+                                f.text(fonts, &tile.label, x + 36.0, r.y + 24.0, 21.0, Weight::Medium, TEXT, r.w);
+                            }
+                            Some(icon) => {
+                                f.icon(icon, (r.x + w / 2.0, r.y + 30.0), 27.0, TEXT);
+                                centered(f, fonts, &tile.label, r.grow(-6.0), r.y + 53.0, 15.0, Weight::Medium, TEXT);
+                            }
+                            None => {
+                                let thumb = Rect::new(r.x + 8.0, r.y + 8.0, 76.0, 76.0);
+                                self.art.cover(f, fonts, (&tile.label, tile.art.as_ref()), thumb, 12.0);
+                                let label = if tile.warning { "Confirm?" } else { &tile.label };
+                                f.text(fonts, label, r.x + 92.0, r.y + 37.0, 14.0, Weight::Medium, TEXT, w - 98.0);
+                            }
+                        }
+                        if active {
+                            focused = Some(r);
+                        }
+                        index += 1;
+                    }
+                    y += height + 10.0;
+                }
+                if let Some(target) = focused {
+                    // Ring positions are relative to the sheet so sliding in does not lag.
+                    let r = self.motion.ring(Rect { x: target.x - offset, ..target }, dt);
+                    focus_ring(f, Rect { x: r.x + offset, ..r }, 18.0);
+                }
+            }
+            Panel::Settings { rows, apply, selected, warning } => {
+                let mut focused = None;
+                for (i, row) in rows.iter().enumerate() {
+                    let r = Rect::new(left, 106.0 + i as f32 * 62.0, width, 54.0);
+                    let active = i == *selected;
+                    f.fill(r, 16.0, if active { ACCENT.alpha(0.32) } else { CARD });
+                    if row.changed {
+                        f.circle((r.x + 14.0, r.y + 27.0), 4.0, ACCENT_2);
+                    }
+                    f.text(fonts, &row.label, r.x + 28.0, r.y + 18.0, 18.0, Weight::Medium, TEXT, 260.0);
+                    let value_width = Frame::measure(fonts, &row.value, 17.0, Weight::Bold);
+                    let right = r.x + r.w - 40.0;
+                    let value_y = if row.position.is_some() { r.y + 11.0 } else { r.y + 18.0 };
+                    f.text(fonts, &row.value, right - value_width, value_y, 17.0, Weight::Bold, TEXT, value_width + 2.0);
+                    if let Some((at, count)) = row.position {
+                        for dot in 0..count {
+                            let x = right - (count - dot) as f32 * 13.0 + 7.0;
+                            let color = if dot == at { ACCENT_2 } else { TEXT.alpha(0.22) };
+                            f.circle((x, r.y + 40.0), 3.5, color);
+                        }
+                    }
+                    if active {
+                        let cy = r.y + 27.0;
+                        for (x, way) in [(right - value_width.max(96.0) - 22.0, -1.0), (right + 18.0, 1.0)] {
+                            f.line((x - 4.0 * way, cy - 7.0), (x + 3.0 * way, cy), 2.5, TEXT);
+                            f.line((x + 3.0 * way, cy), (x - 4.0 * way, cy + 7.0), 2.5, TEXT);
+                        }
+                        focused = Some(r);
+                    }
+                }
+                if let Some(label) = apply {
+                    let r = Rect::new(left, 672.0, width, 56.0);
+                    let active = *selected == rows.len();
+                    if active && *warning {
+                        f.fill(r, 28.0, DANGER);
+                    } else if active {
+                        f.gradient(r, 28.0, ACCENT, Color::rgb(88, 70, 210));
+                    } else {
+                        f.fill(r, 28.0, CARD);
+                    }
+                    centered(f, fonts, label, r, r.y + 19.0, 18.0, Weight::Medium, TEXT);
+                    if active {
+                        focused = Some(r);
+                    }
+                }
+                if let Some(target) = focused {
+                    let r = self.motion.ring(Rect { x: target.x - offset, ..target }, dt);
+                    focus_ring(f, Rect { x: r.x + offset, ..r }, 16.0);
+                }
+            }
+        }
+    }
+}
