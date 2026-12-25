@@ -1,5 +1,6 @@
 //! Eden Deck: pick a game with the controller, press Select + Start for the dashboard.
 
+mod art;
 mod config;
 mod dashboard;
 mod gfx;
@@ -13,6 +14,7 @@ mod process;
 mod settings;
 mod status;
 mod ui;
+mod update;
 
 use config::{Config, Game};
 use dashboard::{Choice, Dashboard, Tab, Tile, RECENT};
@@ -24,7 +26,8 @@ use picker::{Kind, Picked, Picker};
 use process::Eden;
 use sdl2::{event::Event, pixels::PixelFormatEnum, render::Canvas, video::Window, VideoSubsystem};
 use settings::SETTINGS;
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
+use update::Update;
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::mpsc::Receiver, time::{Duration, Instant}};
 
 /// Time for Eden to get keyboard focus back before a shortcut is sent.
 const FOCUS_DELAY: Duration = Duration::from_millis(500);
@@ -53,6 +56,10 @@ struct App {
     games: Vec<Game>,
     /// Updates, DLC and folders found by the last search.
     found: library::Library,
+    /// Cover art arriving from the background download.
+    art: Receiver<art::Update>,
+    /// A running `build.sh`.
+    update: Option<Update>,
     recent: Vec<PathBuf>,
     config: Config,
     eden: Option<Eden>,
@@ -83,9 +90,12 @@ impl App {
         // Look in the usual places before asking.
         let screen = if config.find_eden().is_some() { Screen::Home } else { Screen::Setup };
         let mut found = config.scan_games();
+        let games = std::mem::take(&mut found.games);
         let mut app = Self {
-            games: std::mem::take(&mut found.games),
+            art: art::fetch(&games),
+            games,
             found,
+            update: None,
             recent: config::load_recent(),
             config,
             eden: None,
@@ -322,8 +332,9 @@ impl App {
                 }
                 DockButton::OpenEden => self.launch(None),
                 DockButton::Rescan => self.rescan(),
+                DockButton::Update => self.start_update(),
                 DockButton::Exit => {
-                    if !playing || self.confirm == Some(Confirm::Exit) {
+                    if (!playing && self.update.is_none()) || self.confirm == Some(Confirm::Exit) {
                         return false;
                     }
                     self.confirm = Some(Confirm::Exit);
@@ -347,9 +358,23 @@ impl App {
         true
     }
 
+    fn start_update(&mut self) {
+        if self.update.is_some() {
+            return;
+        }
+        match Update::start(&self.config.source_dir(), &update::log_path()) {
+            Ok(update) => {
+                self.update = Some(update);
+                self.message = None;
+            }
+            Err(error) => self.message = Some(format!("Could not update: {error}")),
+        }
+    }
+
     fn rescan(&mut self) {
         self.found = self.config.scan_games();
         self.games = std::mem::take(&mut self.found.games);
+        self.art = art::fetch(&self.games);
         self.home = Home::default();
         self.go_home();
         let (games, updates, dlc) = (self.games.len(), self.found.updates, self.found.dlc);
@@ -427,6 +452,20 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if let Some(result) = self.update.as_mut().and_then(Update::poll) {
+            self.update = None;
+            self.message = Some(result.into());
+        }
+        while let Ok(update) = self.art.try_recv() {
+            match update {
+                Ok((path, art)) => {
+                    for game in self.games.iter_mut().filter(|g| g.path == path) {
+                        game.art = Some(art.clone());
+                    }
+                }
+                Err(error) => self.message = Some(error),
+            }
+        }
         if let Some((key, at)) = self.hotkey {
             if Instant::now() >= at {
                 self.hotkey = None;
@@ -444,7 +483,7 @@ impl App {
         self.go_home();
         // Eden may have cached new game icons while it was running.
         for game in &mut self.games {
-            game.art = config::find_art(&game.path);
+            game.art = config::find_art(&game.path, game.id.as_deref());
         }
         self.message = (!status.success() && !asked).then(|| format!("Eden closed unexpectedly ({status})."));
         self.save_pending();
@@ -475,9 +514,10 @@ impl App {
         let selected = self.home.selected.min(cards.len().saturating_sub(1));
         let note = match self.confirm {
             Some(Confirm::Switch) => Some("Press A again to close the paused game. Unsaved progress is lost.".into()),
-            Some(Confirm::Exit) => Some("Press A again to exit. Unsaved progress is lost.".into()),
+            Some(Confirm::Exit) if self.eden.is_some() => Some("Press A again to exit. Unsaved progress is lost.".into()),
+            Some(Confirm::Exit) => Some("Press A again to exit. The update may not finish.".into()),
             None if self.eden.as_ref().is_some_and(Eden::closing) => Some("Closing...".to_string()),
-            None => None,
+            None => self.update.as_ref().map(|_| "Updating, this takes a few minutes. Keep Eden Deck open.".into()),
         };
         let mut hints = vec![("A", "Select"), ("Y", "Settings")];
         if self.home.library {
@@ -502,6 +542,7 @@ impl App {
                     DockButton::Library => (Icon::Grid, "All games".into()),
                     DockButton::OpenEden => (Icon::Window, "Open Eden".into()),
                     DockButton::Rescan => (Icon::Refresh, "Rescan".into()),
+                    DockButton::Update => (Icon::Up, if self.update.is_some() { "Updating..." } else { "Update" }.into()),
                     DockButton::Exit => (Icon::Power, "Exit".into()),
                 })
                 .collect();

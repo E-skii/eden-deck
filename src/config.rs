@@ -1,6 +1,6 @@
 //! Settings, Eden discovery and game scanning.
 
-use crate::library::{self, Library};
+use crate::{art, library::{self, Library}};
 use serde::Deserialize;
 use std::{env, fs, os::unix::fs::PermissionsExt, path::{Path, PathBuf}};
 
@@ -13,12 +13,16 @@ pub struct Config {
     pub eden_config: Option<PathBuf>,
     /// Extra folders to search for games.
     pub game_dirs: Vec<PathBuf>,
+    /// Where Eden Deck's code is, if not `~/eden-deck`.
+    pub source_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
 pub struct Game {
     pub title: String,
     pub path: PathBuf,
+    /// Title ID, from the file name or the NSP's ticket.
+    pub id: Option<String>,
     /// Cover image, if one can be found.
     pub art: Option<PathBuf>,
 }
@@ -32,6 +36,10 @@ pub fn config_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))
         .join("eden-deck/config.toml")
+}
+
+pub fn cache_dir() -> PathBuf {
+    env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cache"))
 }
 
 fn expand(path: &Path) -> PathBuf {
@@ -55,6 +63,10 @@ impl Config {
                 .unwrap_or_else(|| home().join(".config"))
                 .join("eden/qt-config.ini")
         })
+    }
+
+    pub fn source_dir(&self) -> PathBuf {
+        self.source_dir.as_deref().map(expand).unwrap_or_else(|| home().join("eden-deck"))
     }
 
     /// The chosen AppImage if it is still there, otherwise the usual places in order.
@@ -129,8 +141,9 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
 }
 
-/// An image next to the game, one in `covers/`, or the icon Eden cached for its title ID.
-pub fn find_art(game: &Path) -> Option<PathBuf> {
+/// An image next to the game or in `covers/`, the game's own icon as cached by Eden,
+/// or one downloaded earlier.
+pub fn find_art(game: &Path, id: Option<&str>) -> Option<PathBuf> {
     let stem = game.file_stem()?.to_string_lossy();
     let covers = config_path().with_file_name("covers");
     let mut candidates = Vec::new();
@@ -138,11 +151,11 @@ pub fn find_art(game: &Path) -> Option<PathBuf> {
         candidates.push(game.with_file_name(format!("{stem}.{extension}")));
         candidates.push(covers.join(format!("{stem}.{extension}")));
     }
-    if let Some(id) = title_id(&stem) {
-        let cache = env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".cache"));
-        candidates.push(cache.join(format!("eden/game_list/{id}.jpeg")));
+    if let Some(id) = id {
+        candidates.push(cache_dir().join(format!("eden/game_list/{id}.jpeg")));
     }
-    candidates.into_iter().find(|p| p.is_file())
+    candidates.extend(art::saved_path(game));
+    candidates.into_iter().find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
 }
 
 /// The 16-digit ID in names such as `Game [0100000000010000][v0]`.

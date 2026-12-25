@@ -3,15 +3,17 @@
 A small controller-driven front end for the [Eden](https://git.eden-emu.dev/eden-emu/eden) emulator, made for Steam Deck.
 
 Opening the app shows a console-style home screen: a row of games (recent first), a dock with
-**All games**, **Open Eden**, **Rescan** and **Exit**, and a **Settings** button in the corner
+**All games**, **Open Eden**, **Rescan**, **Update** and **Exit**, and a **Settings** button in the corner
 (or press **Y**). Press **A** to play. In game, **Select + Start** pauses and slides in Quick
 Access. **Home** there returns to your games with the current one still paused.
 
 The interface is drawn in software and uses the Inter typeface (see `assets/FONT-LICENSE.txt`).
 
-Artwork comes from an image with the same name as the game (beside it, or in
-`~/.config/eden-deck/covers/`), otherwise from Eden's icon cache when the file name contains the
-title ID, such as `[0100000000001000]`. Games without art show their initial.
+Artwork is taken from, in order: an image with the same name as the game (beside it, or in
+`~/.config/eden-deck/covers/`); the game's own icon, once Eden has listed it (open Eden once); or the
+official eShop icon, downloaded automatically. Downloads are matched by title ID, or else by the
+exact game name, using the community [titledb](https://github.com/blawar/titledb) list (about 26 MB
+the first time). Matching happens on the Deck. Games without art show their initial.
 
 - **Quick Access:** resume, quit, restart, screenshot, dock/undock, scaling filter, GPU mode,
   speed limit, mute, volume, and recently played games.
@@ -72,6 +74,19 @@ Pushing this folder to GitHub as its own repository builds the AppImage
 
 On a Steam Deck, `bash build.sh` gets the latest code, builds it in a Distrobox container and replaces
 `~/Applications/eden-deck-x86_64.AppImage`.
+
+**Update** on the home screen runs the same script from `~/eden-deck` (or `source_dir` in
+`config.toml`) and logs to `~/.local/state/eden-deck/update.log`. Exit and reopen when it finishes.
+It cannot ask for a password, so for a private repository save your GitHub sign-in once in Konsole:
+
+```sh
+cd ~/eden-deck
+git config credential.helper store
+git pull
+```
+
+This keeps the token unencrypted in `~/.git-credentials`, so use a token that can only read this
+repository.
 
 ## Controls
 

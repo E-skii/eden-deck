@@ -23,16 +23,21 @@ pub fn from_title_id(id: &str) -> Content {
     }
 }
 
-/// What the tickets inside an NSP say, or `None` if there are none to go by.
-pub fn from_tickets(path: &Path) -> Option<Content> {
-    let kinds: Vec<Content> = file_names(path)
-        .ok()?
+/// The title IDs named by the tickets inside an NSP.
+pub fn ticket_ids(path: &Path) -> Vec<String> {
+    file_names(path)
+        .unwrap_or_default()
         .iter()
         .filter_map(|name| name.strip_suffix(".tik"))
         .filter_map(|rights| rights.get(..16))
         .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(from_title_id)
-        .collect();
+        .map(str::to_ascii_uppercase)
+        .collect()
+}
+
+/// What a set of title IDs amounts to, or `None` if there are none to go by.
+pub fn kind(ids: &[String]) -> Option<Content> {
+    let kinds: Vec<Content> = ids.iter().map(|id| from_title_id(id)).collect();
     // A bundle that includes the game itself can be played.
     [Content::Game, Content::Update, Content::Dlc].into_iter().find(|k| kinds.contains(k))
 }
@@ -96,10 +101,10 @@ mod tests {
             (&["a.nca"], None),
         ] {
             std::fs::write(&path, sample(names)).unwrap();
-            assert_eq!(from_tickets(&path), expected);
+            assert_eq!(kind(&ticket_ids(&path)), expected);
         }
         std::fs::write(&path, "not an archive at all").unwrap();
-        assert_eq!(from_tickets(&path), None);
+        assert!(ticket_ids(&path).is_empty());
         std::fs::remove_file(path).unwrap();
     }
 }

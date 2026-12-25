@@ -97,9 +97,12 @@ impl Search {
         }
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         // A title ID in the name is trusted first, then the ticket inside, then labels.
-        let content = config::title_id(&stem)
-            .map(|id| nsp::from_title_id(&id))
-            .or_else(|| (extension == "nsp").then(|| nsp::from_tickets(&path)).flatten())
+        let named = config::title_id(&stem);
+        let tickets = if named.is_none() && extension == "nsp" { nsp::ticket_ids(&path) } else { Vec::new() };
+        let content = named
+            .as_deref()
+            .map(nsp::from_title_id)
+            .or_else(|| nsp::kind(&tickets))
             .unwrap_or_else(|| from_label(&stem));
         let container = matches!(extension.as_str(), "nsp" | "xci");
         match content {
@@ -107,8 +110,9 @@ impl Search {
                 if container {
                     self.game_folders.insert(dir.to_path_buf());
                 }
-                let art = config::find_art(&path);
-                self.found.games.push(Game { title: config::game_title(&stem), path, art });
+                let id = named.or_else(|| tickets.into_iter().find(|id| nsp::from_title_id(id) == Content::Game));
+                let art = config::find_art(&path, id.as_deref());
+                self.found.games.push(Game { title: config::game_title(&stem), path, id, art });
             }
             Content::Update | Content::Dlc => {
                 if content == Content::Update {
@@ -155,6 +159,7 @@ mod tests {
         let found = search(&[], std::slice::from_ref(&home));
         let titles: Vec<_> = found.games.iter().map(|g| g.title.as_str()).collect();
         assert_eq!(titles, ["Cool", "Loose"]);
+        assert_eq!(found.games[0].id.as_deref(), Some("0100BBB000010000"));
         assert_eq!((found.updates, found.dlc), (1, 1));
         assert_eq!(found.content_folders, [home.join("Downloads/Cool Game")]);
         assert_eq!(found.game_folders, [home.clone(), home.join("Downloads/Cool Game")]);
