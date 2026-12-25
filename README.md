@@ -75,18 +75,13 @@ Pushing this folder to GitHub as its own repository builds the AppImage
 On a Steam Deck, `bash build.sh` gets the latest code, builds it in a Distrobox container and replaces
 `~/Applications/eden-deck-x86_64.AppImage`.
 
-**Update** on the home screen runs the same script from `~/eden-deck` (or `source_dir` in
-`config.toml`) and logs to `~/.local/state/eden-deck/update.log`. Exit and reopen when it finishes.
-It cannot ask for a password, so for a private repository save your GitHub sign-in once in Konsole:
+**Update** on the home screen opens a sign-in screen for your GitHub username and token (paste with
+the buttons or Ctrl+V, or type; Steam + X opens the keyboard). **Update now** then runs the same
+script from `~/eden-deck` (or `source_dir` in `config.toml`) and logs to
+`~/.local/state/eden-deck/update.log`. Exit and reopen when it finishes.
 
-```sh
-cd ~/eden-deck
-git config credential.helper store
-git pull
-```
-
-This keeps the token unencrypted in `~/.git-credentials`, so use a token that can only read this
-repository.
+The sign-in is kept in `~/.config/eden-deck/github`, readable only by your user but not encrypted.
+Use a fine-grained token that can only read this repository.
 
 ## Controls
 

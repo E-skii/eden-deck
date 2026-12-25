@@ -1,6 +1,6 @@
 //! Runs `build.sh` in the background to update Eden Deck.
 
-use crate::config::home;
+use crate::{config::home, signin::SignIn};
 use std::{fs, io, os::unix::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command, Stdio}};
 
 /// `build.sh` exits with this when it cannot download the latest code.
@@ -15,7 +15,7 @@ pub struct Update {
 }
 
 impl Update {
-    pub fn start(source: &Path, log: &Path) -> io::Result<Self> {
+    pub fn start(source: &Path, log: &Path, sign_in: &SignIn) -> io::Result<Self> {
         let script = source.join("build.sh");
         if !script.is_file() {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("no build.sh in {}", source.display())));
@@ -38,6 +38,19 @@ impl Update {
         for name in ["LD_LIBRARY_PATH", "LD_PRELOAD", "APPDIR", "APPIMAGE", "ARGV0", "OWD", "GIT_ASKPASS", "SSH_ASKPASS"] {
             command.env_remove(name);
         }
+        // Hand git the sign-in through the environment, keeping the token out of command lines.
+        if !sign_in.token.is_empty() {
+            let helper = r#"!f() { test "$1" = get && printf 'username=%s\npassword=%s\n' "$EDEN_DECK_USER" "$EDEN_DECK_TOKEN"; }; f"#;
+            command
+                .env("EDEN_DECK_USER", &sign_in.user)
+                .env("EDEN_DECK_TOKEN", &sign_in.token)
+                .env("GIT_CONFIG_COUNT", "2")
+                // An empty value drops other helpers, so an old saved token cannot win.
+                .env("GIT_CONFIG_KEY_0", "credential.helper")
+                .env("GIT_CONFIG_VALUE_0", "")
+                .env("GIT_CONFIG_KEY_1", "credential.https://github.com.helper")
+                .env("GIT_CONFIG_VALUE_1", helper);
+        }
         Ok(Self { child: command.spawn()? })
     }
 
@@ -46,7 +59,7 @@ impl Update {
         let status = self.child.try_wait().ok().flatten()?;
         Some(match status.code() {
             Some(0) => "Updated. Exit and open Eden Deck again.",
-            Some(NO_DOWNLOAD) => "Could not download the update. Check internet and GitHub sign-in.",
+            Some(NO_DOWNLOAD) => "Could not download the update. Check internet, username and token.",
             _ => "Update failed. Details: .local/state/eden-deck/update.log",
         })
     }
@@ -61,8 +74,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("eden-deck-update-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         for (code, start) in [(0, "Updated"), (3, "Could not download"), (1, "Update failed")] {
-            fs::write(dir.join("build.sh"), format!("echo ran $EDEN_DECK_BUTTON; exit {code}")).unwrap();
-            let mut update = Update::start(&dir, &dir.join("log")).unwrap();
+            let script = format!("printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill | grep word; exit {code}");
+            fs::write(dir.join("build.sh"), script).unwrap();
+            let sign_in = SignIn { user: "someone".into(), token: "t0ken".into(), ..SignIn::default() };
+            let mut update = Update::start(&dir, &dir.join("log"), &sign_in).unwrap();
             let message = loop {
                 if let Some(message) = update.poll() {
                     break message;
@@ -70,7 +85,7 @@ mod tests {
                 std::thread::yield_now();
             };
             assert!(message.starts_with(start));
-            assert_eq!(fs::read_to_string(dir.join("log")).unwrap(), "ran 1\n");
+            assert_eq!(fs::read_to_string(dir.join("log")).unwrap(), "password=t0ken\n");
         }
         fs::remove_dir_all(dir).unwrap();
     }
