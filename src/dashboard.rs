@@ -2,16 +2,12 @@
 
 use crate::{hotkeys::Hotkey, input::Action, settings::{CONTROLLER_FROM, PERFORMANCE_FROM, SETTINGS}};
 
-/// How many recently played games the panel shows.
-pub const RECENT: usize = 3;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tile {
     Resume,
     Home,
-    Settings,
-    Performance,
-    Controller,
+    /// Opens another page.
+    Page(Tab),
     Restart,
     CloseGame,
     Live(Hotkey),
@@ -19,19 +15,30 @@ pub enum Tile {
     OpenEden,
     Rescan,
     Exit,
-    Recent(usize),
 }
 
+/// The pages of the panel: the main one, and those it leads to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tab {
     #[default]
     Quick,
+    Tools,
     Settings,
     Performance,
     Controller,
 }
 
-pub const TABS: [Tab; 4] = [Tab::Quick, Tab::Settings, Tab::Performance, Tab::Controller];
+impl Tab {
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Quick => "Quick access",
+            Tab::Tools => "Game tools",
+            Tab::Settings => "Settings",
+            Tab::Performance => "Performance",
+            Tab::Controller => "Controller",
+        }
+    }
+}
 
 /// What the player asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,29 +56,33 @@ pub enum Choice {
 #[derive(Default)]
 pub struct Dashboard {
     pub tab: Tab,
+    /// The page the panel was opened on; going back from it closes the panel.
+    root: Tab,
     pub selected: usize,
     pub confirming: bool,
 }
 
-/// The quick access panel, row by row. `selected` counts through the rows in order.
-pub fn rows(playing: bool, recent: usize) -> Vec<Vec<Tile>> {
+/// The tiles of the main and game tools pages, row by row. `selected` counts through them.
+pub fn rows(tab: Tab, playing: bool) -> Vec<Vec<Tile>> {
     use Hotkey::*;
     use Tile::*;
-    let mut rows = if playing {
-        vec![
-            vec![Resume],
-            vec![Home, Settings, Performance, Controller, Restart],
-            vec![CloseGame, Exit],
+    if tab == Tab::Tools {
+        return vec![
             vec![Live(Screenshot), Live(Docked), Live(SpeedLimit)],
             vec![Live(Filter), Live(GpuMode), FrameGen],
-            vec![Live(VolumeDown), Live(Mute), Live(VolumeUp)],
-        ]
-    } else {
-        vec![vec![Home], vec![Settings, Performance, Controller, OpenEden], vec![Rescan, Exit]]
-    };
-    if recent > 0 {
-        rows.push((0..recent.min(RECENT)).map(Recent).collect());
+            vec![Restart],
+        ];
     }
+    let mut rows = if playing {
+        vec![vec![Resume], vec![Home, CloseGame], vec![Live(VolumeDown), Live(Mute), Live(VolumeUp)]]
+    } else {
+        vec![vec![Home], vec![OpenEden, Rescan]]
+    };
+    rows.push(vec![Page(Tab::Performance)]);
+    if playing {
+        rows.push(vec![Page(Tab::Tools)]);
+    }
+    rows.extend([vec![Page(Tab::Controller)], vec![Page(Tab::Settings)], vec![Exit]]);
     rows
 }
 
@@ -104,28 +115,40 @@ fn navigate(rows: &[Vec<Tile>], selected: usize, action: Action) -> usize {
 
 impl Dashboard {
     pub fn open(&mut self, tab: Tab) {
-        *self = Self { tab, ..Self::default() };
+        *self = Self { tab, root: tab, ..Self::default() };
+    }
+
+    /// Moves to a page from the main one.
+    pub fn enter(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.selected = 0;
+        self.confirming = false;
+    }
+
+    /// Returns to the main page with the way back in highlighted. False if there is nowhere
+    /// to go back to.
+    fn back(&mut self, playing: bool) -> bool {
+        if self.tab == self.root {
+            return false;
+        }
+        let from = Tile::Page(self.tab);
+        let at = rows(Tab::Quick, playing).concat().iter().position(|&t| t == from);
+        self.enter(Tab::Quick);
+        self.selected = at.unwrap_or(0);
+        true
     }
 
     /// `needs_confirm` says which choices would lose unsaved progress.
-    pub fn handle(&mut self, action: Action, playing: bool, recent: usize,
-                  needs_confirm: impl Fn(Choice) -> bool) -> Option<Choice> {
+    pub fn handle(&mut self, action: Action, playing: bool, needs_confirm: impl Fn(Choice) -> bool) -> Option<Choice> {
         if action == Action::Cancel {
-            return Some(Choice::Close);
-        }
-        if matches!(action, Action::PageUp | Action::PageDown) {
-            let at = TABS.iter().position(|&t| t == self.tab).unwrap_or(0);
-            self.tab = TABS[if action == Action::PageUp { at.saturating_sub(1) } else { (at + 1).min(TABS.len() - 1) }];
-            self.selected = 0;
-            self.confirming = false;
-            return None;
+            return (!self.back(playing)).then_some(Choice::Close);
         }
         if action != Action::Accept {
             self.confirming = false;
         }
         match self.tab {
-            Tab::Quick => {
-                let rows = rows(playing, recent);
+            Tab::Quick | Tab::Tools => {
+                let rows = rows(self.tab, playing);
                 let tiles: Vec<Tile> = rows.concat();
                 self.selected = self.selected.min(tiles.len() - 1);
                 if action == Action::Accept {
@@ -180,33 +203,33 @@ impl Dashboard {
 mod tests {
     use super::*;
 
-    #[test]
-    fn grid_navigation_and_confirmation() {
-        let mut d = Dashboard::default();
-        let quit = |c| c == Choice::Tile(Tile::CloseGame);
-        d.handle(Action::Down, true, 1, quit);
-        d.handle(Action::Down, true, 1, quit);
-        assert_eq!(d.handle(Action::Accept, true, 1, quit), None);
-        assert!(d.confirming);
-        assert_eq!(d.handle(Action::Accept, true, 1, quit), Some(Choice::Tile(Tile::CloseGame)));
-        for _ in 0..6 {
-            d.handle(Action::Down, true, 1, quit);
-        }
-        assert_eq!(d.handle(Action::Accept, true, 1, quit), Some(Choice::Tile(Tile::Recent(0))));
+    fn press(d: &mut Dashboard, action: Action) -> Option<Choice> {
+        d.handle(action, true, |c| c == Choice::Tile(Tile::CloseGame))
     }
 
     #[test]
-    fn shoulders_switch_tabs() {
-        let mut c = Dashboard::default();
-        for _ in 0..3 {
-            c.handle(Action::PageDown, false, 0, |_| false);
-        }
-        assert_eq!(c.tab, Tab::Controller);
-        assert_eq!(c.handle(Action::Right, false, 0, |_| false),
-            Some(Choice::Change { setting: CONTROLLER_FROM, forward: true }));
-
+    fn grid_navigation_and_confirmation() {
         let mut d = Dashboard::default();
-        d.handle(Action::PageDown, false, 0, |_| false);
-        assert_eq!(d.handle(Action::Right, false, 0, |_| false), Some(Choice::Change { setting: 0, forward: true }));
+        press(&mut d, Action::Down);
+        press(&mut d, Action::Right);
+        assert_eq!(press(&mut d, Action::Accept), None);
+        assert!(d.confirming);
+        assert_eq!(press(&mut d, Action::Accept), Some(Choice::Tile(Tile::CloseGame)));
+    }
+
+    #[test]
+    fn pages_lead_back_to_the_main_one() {
+        let mut d = Dashboard::default();
+        for _ in 0..3 {
+            press(&mut d, Action::Down);
+        }
+        assert_eq!(press(&mut d, Action::Accept), Some(Choice::Tile(Tile::Page(Tab::Performance))));
+        d.enter(Tab::Performance);
+        assert_eq!(press(&mut d, Action::Right), Some(Choice::Change { setting: PERFORMANCE_FROM, forward: true }));
+        assert_eq!(press(&mut d, Action::Cancel), None);
+        assert_eq!((d.tab, rows(Tab::Quick, true).concat()[d.selected]), (Tab::Quick, Tile::Page(Tab::Performance)));
+        assert_eq!(press(&mut d, Action::Cancel), Some(Choice::Close));
+        d.open(Tab::Settings);
+        assert_eq!(press(&mut d, Action::Cancel), Some(Choice::Close), "opened directly, so B closes");
     }
 }

@@ -5,7 +5,8 @@ A small controller-driven front end for the [Eden](https://git.eden-emu.dev/eden
 Opening the app shows a console-style home screen: a row of games (recent first), a dock with
 **All games**, **Open Eden**, **Rescan**, **Update** and **Exit**, and a **Settings** button in the corner
 (or press **Y**). Press **A** to play. In game, **Select + Start** pauses and slides in Quick
-Access. **Home** there returns to your games with the current one still paused.
+Access: the main controls, then pages for **Performance**, **Game tools**, **Controller** and
+**Settings** (**B** goes back). **Home** there returns to your games with the current one still paused.
 
 The interface is drawn in software and uses the Inter typeface (see `assets/FONT-LICENSE.txt`).
 
@@ -18,8 +19,8 @@ the first time). Matching happens on the Deck. Games without art show their init
 Press **Start** on a game to manage it. **Hide from home** takes it off the home screen and Quick
 Access without deleting anything; it stays in **All games**, where **Start** can show it again.
 
-- **Quick Access:** resume, quit, restart, screenshot, dock/undock, scaling filter, GPU mode,
-  speed limit, mute, volume, and recently played games.
+- **Quick Access:** resume, home, quit and volume up front; screenshot, dock/undock, filter, GPU
+  mode, speed limit, frame generation and restart under **Game tools**.
 - **Settings:** speed limit, volume, where Eden is and frame generation setup.
 - **Performance:** every video setting: FSR super resolution (one setting for FSR 1 upscaling:
   **Native** 1x, **Quality** 0.75x, **Performance** 0.5x), resolution, scaling filter, FSR sharpness,
@@ -28,11 +29,11 @@ Access without deleting anything; it stays in **All games**, where **Start** can
 - **Frame generation:** uses [lsfg-vk](https://lsfg-vk.dev) 2.0, because Eden's own is Android-only.
   **Settings > Frame gen setup** downloads the official build (checksum verified) into `~/.local`,
   or leaves an existing install alone. Also buy and install Lossless Scaling on Steam and pick its
-  `lsfg-vk` branch (Properties > Betas). Then choose 2x, 3x or 4x on the Performance tab, or with the
-  **Frame gen** button in Quick Access while a game runs. It switches without a restart, except for a
+  `lsfg-vk` branch (Properties > Betas). Then choose 2x, 3x or 4x on the Performance page, or with the
+  **Frame gen** button under Game tools while a game runs. It switches without a restart, except for a
   game started before you first used frame generation. Eden Deck keeps its own lsfg-vk settings in
   `~/.config/eden-deck/lsfg-vk.toml`; once used, they replace other lsfg-vk profiles for Eden.
-- **Controller:** (L1 / R1 to switch tabs) shows the controller detected. **Button setup** is
+- **Controller:** shows the controller detected. **Button setup** is
   **Automatic** (before a game, if player 1 is bound to a different controller than the one you are
   using, it is set up for yours; a swapped A/B layout is kept), **Leave as is**, or one of your saved
   Eden input profiles (applied exactly as saved). Also player 1's controller type, A/B and X/Y swap, vibration,

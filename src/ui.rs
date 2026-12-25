@@ -41,8 +41,9 @@ pub enum Focus {
 #[derive(PartialEq, Clone)]
 pub struct Tile {
     pub label: String,
-    pub icon: Option<Icon>,
-    pub art: Option<PathBuf>,
+    pub icon: Icon,
+    /// Set for a full-width line that leads to another page, saying what is there.
+    pub detail: Option<String>,
     pub warning: bool,
 }
 
@@ -57,9 +58,10 @@ pub struct Row {
 
 #[derive(PartialEq, Clone)]
 pub enum Panel {
-    Quick { rows: Vec<Vec<Tile>>, selected: usize },
-    /// The Settings, Performance or Controller tab.
-    Settings { tab: usize, rows: Vec<Row>, apply: Option<String>, selected: usize, warning: bool },
+    /// Buttons and links: the main page and game tools. `back` is set on pages under the main one.
+    Tiles { title: &'static str, back: bool, rows: Vec<Vec<Tile>>, selected: usize },
+    /// A page of settings, scrolling if there are many.
+    List { title: &'static str, rows: Vec<Row>, apply: Option<String>, selected: usize, warning: bool },
 }
 
 #[derive(PartialEq, Clone)]
@@ -90,7 +92,8 @@ pub enum Hit {
     Card(usize),
     Dock(usize),
     Gear,
-    Tab(usize),
+    /// The page title, which leads back.
+    Back,
     Tile(usize),
     Row(usize),
     /// The left or right arrow of the highlighted setting.
@@ -105,6 +108,8 @@ struct Motion {
     /// Focus ring rectangle as it glides between items.
     ring: Option<[f32; 4]>,
     panel: f32,
+    /// First row in view of a long settings page, and which page that is.
+    first: (usize, &'static str),
     moving: bool,
 }
 
@@ -460,45 +465,34 @@ impl Painter {
         let left = 672.0 + offset;
         let width = 576.0;
 
-        // Tab switcher
-        let open = match panel {
-            Panel::Quick { .. } => 0,
-            Panel::Settings { tab, .. } => *tab,
+        let (title, back) = match panel {
+            Panel::Tiles { title, back, .. } => (*title, *back),
+            Panel::List { title, .. } => (*title, true),
         };
-        // The shoulder buttons that move between tabs sit at either end.
-        for (label, x) in [("L1", left), ("R1", left + width - 30.0)] {
-            let badge = Rect::new(x, 46.0, 30.0, 24.0);
-            f.ring(badge, 8.0, 1.5, MUTED);
-            centered(f, fonts, label, badge, badge.y + 5.0, 12.0, Weight::Bold, MUTED);
+        let mut x = left;
+        if back {
+            f.line((x + 12.0, 46.0), (x + 3.0, 55.0), 3.0, MUTED);
+            f.line((x + 3.0, 55.0), (x + 12.0, 64.0), 3.0, MUTED);
+            x += 30.0;
+            self.hits.push((Rect::new(left - 8.0, 30.0, 300.0, 52.0), Hit::Back));
         }
-        let (start, span) = (left + 36.0, width - 72.0);
-        f.fill(Rect::new(start, 32.0, span, 52.0), 26.0, CARD);
-        for (i, name) in ["Quick", "Settings", "Performance", "Controller"].iter().enumerate() {
-            let tab = Rect::new(start + 4.0 + i as f32 * (span - 8.0) / 4.0, 36.0, (span - 8.0) / 4.0, 44.0);
-            self.hits.push((tab, Hit::Tab(i)));
-            if i == open {
-                f.gradient(tab, 22.0, ACCENT, Color::rgb(94, 76, 222));
-            }
-            centered(f, fonts, name, tab, 50.0, 15.0, Weight::Medium, if i == open { TEXT } else { MUTED });
-        }
+        f.text(fonts, title, x, 38.0, 30.0, Weight::Bold, TEXT, 500.0);
 
         match panel {
-            Panel::Quick { rows, selected } => {
-                let mut y = 106.0;
+            Panel::Tiles { rows, selected, .. } => {
+                let mut y = 104.0;
                 let mut index = 0;
                 let mut focused = None;
                 for row in rows {
-                    let art_row = row.iter().any(|t| t.icon.is_none());
-                    let height = if art_row { 92.0 } else if row.len() == 1 { 68.0 } else { 80.0 };
-                    if art_row {
-                        y += 6.0;
-                        f.text(fonts, "Jump back in", left, y, 14.0, Weight::Medium, MUTED, 300.0);
-                        y += 24.0;
-                    }
-                    let columns = if art_row { 3 } else { row.len() };
-                    let w = (width - 10.0 * (columns as f32 - 1.0)) / columns as f32;
+                    let link = row[0].detail.is_some();
+                    let height = match () {
+                        _ if link => 62.0,
+                        _ if row.len() == 1 => 68.0,
+                        _ => 84.0,
+                    };
+                    let w = (width - 12.0 * (row.len() as f32 - 1.0)) / row.len() as f32;
                     for (column, tile) in row.iter().enumerate() {
-                        let r = Rect::new(left + column as f32 * (w + 10.0), y, w, height);
+                        let r = Rect::new(left + column as f32 * (w + 12.0), y, w, height);
                         let active = index == *selected;
                         self.hits.push((r, Hit::Tile(index)));
                         if tile.warning {
@@ -507,32 +501,30 @@ impl Painter {
                             f.gradient(r, 18.0, ACCENT, Color::rgb(88, 70, 210));
                         } else {
                             f.fill(r, 18.0, CARD);
-                            f.ring(r, 18.0, 1.0, EDGE);
                         }
-                        match tile.icon {
-                            Some(icon) if row.len() == 1 => {
-                                let label_width = Frame::measure(fonts, &tile.label, 21.0, Weight::Medium);
-                                let x = r.x + (r.w - label_width - 36.0) / 2.0;
-                                f.icon(icon, (x + 10.0, r.y + height / 2.0), 24.0, TEXT);
-                                f.text(fonts, &tile.label, x + 36.0, r.y + 24.0, 21.0, Weight::Medium, TEXT, r.w);
-                            }
-                            Some(icon) => {
-                                f.icon(icon, (r.x + w / 2.0, r.y + 30.0), 27.0, TEXT);
-                                centered(f, fonts, &tile.label, r.grow(-6.0), r.y + 53.0, 15.0, Weight::Medium, TEXT);
-                            }
-                            None => {
-                                let thumb = Rect::new(r.x + 8.0, r.y + 8.0, 76.0, 76.0);
-                                self.art.cover(f, fonts, (&tile.label, tile.art.as_ref()), thumb, 12.0);
-                                let label = if tile.warning { "Confirm?" } else { &tile.label };
-                                f.text(fonts, label, r.x + 92.0, r.y + 37.0, 14.0, Weight::Medium, TEXT, w - 98.0);
-                            }
+                        if let Some(detail) = &tile.detail {
+                            f.icon(tile.icon, (r.x + 34.0, r.y + height / 2.0), 25.0, TEXT);
+                            f.text(fonts, &tile.label, r.x + 66.0, r.y + 12.0, 19.0, Weight::Medium, TEXT, r.w - 110.0);
+                            let soft = if active { TEXT.alpha(0.8) } else { MUTED };
+                            f.text(fonts, detail, r.x + 66.0, r.y + 37.0, 14.0, Weight::Regular, soft, r.w - 110.0);
+                            let (cx, cy) = (r.x + r.w - 28.0, r.y + height / 2.0);
+                            f.line((cx - 4.0, cy - 7.0), (cx + 3.0, cy), 2.5, soft);
+                            f.line((cx + 3.0, cy), (cx - 4.0, cy + 7.0), 2.5, soft);
+                        } else if row.len() == 1 {
+                            let label = Frame::measure(fonts, &tile.label, 21.0, Weight::Medium);
+                            let start = r.x + (r.w - label - 36.0) / 2.0;
+                            f.icon(tile.icon, (start + 10.0, r.y + height / 2.0), 24.0, TEXT);
+                            f.text(fonts, &tile.label, start + 36.0, r.y + 23.0, 21.0, Weight::Medium, TEXT, r.w);
+                        } else {
+                            f.icon(tile.icon, (r.x + w / 2.0, r.y + 32.0), 27.0, TEXT);
+                            centered(f, fonts, &tile.label, r.grow(-6.0), r.y + 56.0, 15.0, Weight::Medium, TEXT);
                         }
                         if active {
                             focused = Some(r);
                         }
                         index += 1;
                     }
-                    y += height + 10.0;
+                    y += height + if link { 8.0 } else { 14.0 };
                 }
                 if let Some(target) = focused {
                     // Ring positions are relative to the sheet so sliding in does not lag.
@@ -540,34 +532,34 @@ impl Painter {
                     focus_ring(f, Rect { x: r.x + offset, ..r }, 18.0);
                 }
             }
-            Panel::Settings { rows, apply, selected, warning, .. } => {
+            Panel::List { title, rows, apply, selected, warning } => {
+                const VISIBLE: usize = 8;
+                // Scroll only when the highlight leaves the view, so a pointer does not drag it.
+                if self.motion.first.1 != *title {
+                    self.motion.first = (0, title);
+                    self.motion.ring = None;
+                }
+                let at = (*selected).min(rows.len().saturating_sub(1));
+                let first = self.motion.first.0.clamp(at.saturating_sub(VISIBLE - 1), at);
+                self.motion.first.0 = first;
+                let narrow = if rows.len() > VISIBLE { width - 14.0 } else { width };
                 let mut focused = None;
-                // A long tab packs its rows closer so that they all stay on screen.
-                let (pitch, tall) = if rows.len() > 10 { (46.0, 42.0) } else { (56.0, 50.0) };
-                let squeeze = (50.0 - tall) / 2.0;
-                for (i, row) in rows.iter().enumerate() {
-                    let r = Rect::new(left, 100.0 + i as f32 * pitch, width, tall);
+                for (line, (i, row)) in rows.iter().enumerate().skip(first).take(VISIBLE).enumerate() {
+                    let r = Rect::new(left, 100.0 + line as f32 * 68.0, narrow, 60.0);
                     let active = i == *selected;
                     self.hits.push((r, Hit::Row(i)));
-                    f.fill(r, 16.0, if active { ACCENT.alpha(0.32) } else { CARD });
+                    f.fill(r, 18.0, if active { ACCENT.alpha(0.32) } else { CARD });
                     if row.changed {
-                        f.circle((r.x + 14.0, r.y + tall / 2.0), 4.0, ACCENT_2);
+                        f.circle((r.x + 14.0, r.y + 30.0), 4.0, ACCENT_2);
                     }
-                    f.text(fonts, &row.label, r.x + 28.0, r.y + 15.0 - squeeze, 18.0, Weight::Medium, TEXT, 260.0);
-                    let value_width = Frame::measure(fonts, &row.value, 17.0, Weight::Bold);
+                    f.text(fonts, &row.label, r.x + 28.0, r.y + 20.0, 19.0, Weight::Medium, TEXT, 270.0);
+                    let value_width = Frame::measure(fonts, &row.value, 18.0, Weight::Bold).min(230.0);
                     let right = r.x + r.w - 40.0;
-                    let value_y = if row.position.is_some() { r.y + 8.0 - squeeze } else { r.y + 16.0 - squeeze };
-                    f.text(fonts, &row.value, right - value_width, value_y, 17.0, Weight::Bold, TEXT, value_width + 2.0);
-                    if let Some((at, count)) = row.position {
-                        for dot in 0..count {
-                            let x = right - (count - dot) as f32 * 13.0 + 7.0;
-                            let color = if dot == at { ACCENT_2 } else { TEXT.alpha(0.22) };
-                            f.circle((x, r.y + 37.0 - squeeze * 1.5), 3.5, color);
-                        }
-                    }
+                    let color = if active { TEXT } else { ACCENT_2.mix(TEXT, 0.4) };
+                    f.text(fonts, &row.value, right - value_width, r.y + 20.0, 18.0, Weight::Bold, color, value_width + 2.0);
                     if active {
-                        let cy = r.y + tall / 2.0;
-                        for (x, way) in [(right - value_width.max(96.0) - 22.0, -1.0), (right + 18.0, 1.0)] {
+                        let cy = r.y + 30.0;
+                        for (x, way) in [(right - value_width - 20.0, -1.0), (right + 18.0, 1.0)] {
                             // A row without choices only opens something, so it points right.
                             if row.position.is_none() && way < 0.0 {
                                 continue;
@@ -580,6 +572,12 @@ impl Painter {
                         }
                         focused = Some(r);
                     }
+                }
+                if rows.len() > VISIBLE {
+                    let track = Rect::new(left + width - 5.0, 100.0, 5.0, 68.0 * VISIBLE as f32 - 8.0);
+                    f.fill(track, 2.5, CARD);
+                    let part = track.h / rows.len() as f32;
+                    f.fill(Rect::new(track.x, track.y + part * first as f32, track.w, part * VISIBLE as f32), 2.5, MUTED);
                 }
                 if let Some(label) = apply {
                     let r = Rect::new(left, 672.0, width, 56.0);
@@ -599,7 +597,7 @@ impl Painter {
                 }
                 if let Some(target) = focused {
                     let r = self.motion.ring(Rect { x: target.x - offset, ..target }, dt);
-                    focus_ring(f, Rect { x: r.x + offset, ..r }, 16.0);
+                    focus_ring(f, Rect { x: r.x + offset, ..r }, 18.0);
                 }
             }
         }

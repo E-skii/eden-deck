@@ -22,7 +22,7 @@ mod update;
 
 use config::{Config, Game};
 use controls::{Pad, Setup};
-use dashboard::{Choice, Dashboard, Tab, Tile, RECENT, TABS};
+use dashboard::{Choice, Dashboard, Tab, Tile};
 use gfx::{Frame, Icon};
 use home::{DockButton, Focus, Home, HomeChoice};
 use hotkeys::Hotkey;
@@ -177,13 +177,6 @@ impl App {
     /// Recent games that still exist.
     fn played(&self) -> Vec<&Game> {
         self.recent.iter().filter_map(|p| self.games.iter().find(|g| &g.path == p)).collect()
-    }
-
-    /// Recent games to offer in Quick Access.
-    fn recent_games(&self) -> Vec<&Game> {
-        let mut recent = self.played();
-        recent.retain(|g| !self.hidden.contains(&g.path));
-        recent
     }
 
     fn is_playing(&self, game: &Path) -> bool {
@@ -559,16 +552,10 @@ impl App {
 
     fn handle_dashboard(&mut self, action: Action) -> bool {
         let playing = self.eden.is_some();
-        let recent: Vec<PathBuf> = self.recent_games().iter().map(|g| g.path.clone()).collect();
-        let current = self.playing.clone();
         let needs_confirm = |choice| {
-            playing && match choice {
-                Choice::ApplyAndRestart | Choice::Tile(Tile::CloseGame | Tile::Restart | Tile::Exit) => true,
-                Choice::Tile(Tile::Recent(i)) => recent.get(i) != current.as_ref(),
-                _ => false,
-            }
+            playing && matches!(choice, Choice::ApplyAndRestart | Choice::Tile(Tile::CloseGame | Tile::Restart | Tile::Exit))
         };
-        let Some(choice) = self.dashboard.handle(action, playing, recent.len(), needs_confirm) else { return true };
+        let Some(choice) = self.dashboard.handle(action, playing, needs_confirm) else { return true };
         match choice {
             Choice::Close => self.close_dashboard(),
             Choice::Change { setting, forward } => self.change(setting, forward),
@@ -591,9 +578,7 @@ impl App {
             Choice::Tile(tile) => match tile {
                 Tile::Resume => self.resume(),
                 Tile::Home => self.go_home(),
-                Tile::Settings => self.dashboard.open(Tab::Settings),
-                Tile::Performance => self.dashboard.open(Tab::Performance),
-                Tile::Controller => self.dashboard.open(Tab::Controller),
+                Tile::Page(page) => self.dashboard.enter(page),
                 Tile::CloseGame => self.switch_to(None),
                 Tile::Restart => self.switch_to(Some(self.playing.clone())),
                 Tile::FrameGen => self.cycle_frame_gen(),
@@ -604,17 +589,6 @@ impl App {
                 Tile::OpenEden => self.launch(None),
                 Tile::Rescan => self.rescan(),
                 Tile::Exit => return false,
-                Tile::Recent(i) => {
-                    if let Some(path) = recent.get(i).cloned() {
-                        if self.is_playing(&path) {
-                            self.resume();
-                        } else if playing {
-                            self.switch_to(Some(Some(path)));
-                        } else {
-                            self.launch(Some(path));
-                        }
-                    }
-                }
             },
         }
         true
@@ -815,64 +789,71 @@ impl App {
         (screen, note, hints)
     }
 
+    fn tile(&self, tile: Tile) -> ui::Tile {
+        let (label, icon) = match tile {
+            Tile::Resume => ("Resume", Icon::Play),
+            Tile::Home => ("Home", Icon::Home),
+            Tile::CloseGame => ("Quit game", Icon::Close),
+            Tile::Restart => ("Restart game", Icon::Restart),
+            Tile::Exit => ("Exit app", Icon::Power),
+            Tile::OpenEden => ("Open Eden", Icon::Window),
+            Tile::Rescan => ("Rescan", Icon::Refresh),
+            Tile::Live(Hotkey::Screenshot) => ("Screenshot", Icon::Camera),
+            Tile::Live(Hotkey::Docked) => ("Dock mode", Icon::Dock),
+            Tile::Live(Hotkey::Filter) => ("Next filter", Icon::Filter),
+            Tile::Live(Hotkey::GpuMode) => ("GPU mode", Icon::Chip),
+            Tile::Live(Hotkey::SpeedLimit) => ("Speed limit", Icon::Gauge),
+            Tile::Live(Hotkey::Mute) => ("Mute", Icon::Mute),
+            Tile::Live(Hotkey::VolumeDown) => ("Volume -", Icon::VolumeDown),
+            Tile::Live(Hotkey::VolumeUp) => ("Volume +", Icon::VolumeUp),
+            Tile::FrameGen => ("Frame gen", Icon::Play),
+            Tile::Page(Tab::Performance) => ("Performance", Icon::Gauge),
+            Tile::Page(Tab::Tools) => ("Game tools", Icon::Camera),
+            Tile::Page(Tab::Controller) => ("Controller", Icon::Pad),
+            Tile::Page(_) => ("Settings", Icon::Gear),
+        };
+        let detail = match tile {
+            Tile::Page(Tab::Performance) => Some("Graphics, FSR and frame generation"),
+            Tile::Page(Tab::Tools) => Some("Screenshot, dock mode, filters and restart"),
+            Tile::Page(Tab::Controller) => Some("Type, buttons, vibration and motion"),
+            Tile::Page(_) => Some("Volume, speed limit and setup"),
+            _ => None,
+        };
+        let label = match tile {
+            Tile::FrameGen if self.value(index_of("multiplier")) != "1" => format!("{label} {}x", self.value(index_of("multiplier"))),
+            Tile::FrameGen => format!("{label} off"),
+            _ => label.into(),
+        };
+        ui::Tile { label, icon, detail: detail.map(String::from), warning: false }
+    }
+
     fn panel_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
         let playing = self.eden.is_some();
         let game = self.playing.as_ref().and_then(|p| self.games.iter().find(|g| &g.path == p));
         let selected = self.dashboard.selected;
         let (panel, note, hints) = match self.dashboard.tab {
-            Tab::Quick => {
-                let recent = self.recent_games();
+            tab @ (Tab::Quick | Tab::Tools) => {
                 let mut index = 0;
-                let rows = dashboard::rows(playing, recent.len().min(RECENT))
+                let rows = dashboard::rows(tab, playing)
                     .into_iter()
                     .map(|row| {
                         row.into_iter()
                             .map(|tile| {
                                 let warning = self.dashboard.confirming && index == selected;
                                 index += 1;
-                                let (label, icon) = match tile {
-                                    Tile::Resume => ("Resume", Icon::Play),
-                                    Tile::Home => ("Home", Icon::Home),
-                                    Tile::Settings => ("Settings", Icon::Gear),
-                                    Tile::Performance => ("Performance", Icon::Gauge),
-                                    Tile::Controller => ("Controller", Icon::Pad),
-                                    Tile::CloseGame => ("Quit game", Icon::Close),
-                                    Tile::Restart => ("Restart", Icon::Restart),
-                                    Tile::Exit => ("Exit app", Icon::Power),
-                                    Tile::OpenEden => ("Open Eden", Icon::Window),
-                                    Tile::Rescan => ("Rescan", Icon::Refresh),
-                                    Tile::Live(Hotkey::Screenshot) => ("Screenshot", Icon::Camera),
-                                    Tile::Live(Hotkey::Docked) => ("Dock mode", Icon::Dock),
-                                    Tile::Live(Hotkey::Filter) => ("Next filter", Icon::Filter),
-                                    Tile::Live(Hotkey::GpuMode) => ("GPU mode", Icon::Chip),
-                                    Tile::Live(Hotkey::SpeedLimit) => ("Speed limit", Icon::Gauge),
-                                    Tile::Live(Hotkey::Mute) => ("Mute", Icon::Mute),
-                                    Tile::Live(Hotkey::VolumeDown) => ("Volume -", Icon::VolumeDown),
-                                    Tile::Live(Hotkey::VolumeUp) => ("Volume +", Icon::VolumeUp),
-                                    Tile::FrameGen => {
-                                        let label = match self.value(index_of("multiplier")) {
-                                            "1" => "Frame gen off".to_string(),
-                                            times => format!("Frame gen {times}x"),
-                                        };
-                                        return ui::Tile { label, icon: Some(Icon::Play), art: None, warning };
-                                    }
-                                    Tile::Recent(r) => {
-                                        return ui::Tile {
-                                            label: recent[r].title.clone(),
-                                            icon: None,
-                                            art: recent[r].art.clone(),
-                                            warning,
-                                        }
-                                    }
-                                };
-                                let label = if warning { "Confirm?" } else { label };
-                                ui::Tile { label: label.into(), icon: Some(icon), art: None, warning }
+                                let mut shown = self.tile(tile);
+                                if warning {
+                                    shown.label = "Confirm?".into();
+                                    shown.warning = true;
+                                }
+                                shown
                             })
                             .collect()
                     })
                     .collect();
                 let note = self.dashboard.confirming.then(|| "Press A again. Unsaved progress is lost.".to_string());
-                (ui::Panel::Quick { rows, selected }, note, vec![("A", "Select"), ("B", "Back")])
+                let panel = ui::Panel::Tiles { title: tab.title(), back: tab != Tab::Quick, rows, selected };
+                (panel, note, vec![("A", "Select"), ("B", "Back")])
             }
             tab @ (Tab::Settings | Tab::Performance | Tab::Controller) => {
                 let mut rows: Vec<ui::Row> = dashboard::shown_settings(tab)
@@ -918,8 +899,7 @@ impl App {
                 });
                 let note = self.dashboard.confirming.then(|| "Unsaved progress is lost.".to_string());
                 let hint = if playing { "Applies at next launch" } else { "Saved automatically" };
-                let tab = TABS.iter().position(|&t| t == tab).unwrap_or(1);
-                let panel = ui::Panel::Settings { tab, rows, apply, selected, warning: self.dashboard.confirming };
+                let panel = ui::Panel::List { title: tab.title(), rows, apply, selected, warning: self.dashboard.confirming };
                 (panel, note, vec![("B", "Back"), ("< >", hint)])
             }
         };

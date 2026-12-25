@@ -1,6 +1,6 @@
 //! Mouse (and touchscreen) control: pointing highlights, clicking presses A.
 
-use crate::{dashboard::TABS, input::Action, signin, ui::{Hit, Painter}, App, Screen};
+use crate::{input::Action, signin, ui::{Hit, Painter}, App, Screen};
 use sdl2::{event::Event, mouse::MouseButton};
 
 impl App {
@@ -20,16 +20,13 @@ impl App {
             }
             Event::MouseButtonUp { mouse_btn: MouseButton::Left, x, y, .. } => {
                 let hit = painter.hit(x, y)?;
-                if let Hit::Tab(i) = hit {
-                    self.dashboard.open(TABS[i]);
-                    return None;
-                }
                 self.point(hit);
                 // Clicking a text box only puts the cursor there; Enter is what moves on.
                 if self.screen == Screen::SignIn && matches!(hit, Hit::Button(signin::USER | signin::TOKEN)) {
                     return None;
                 }
                 Some(match hit {
+                    Hit::Back => Action::Cancel,
                     Hit::Arrow { forward: true } => Action::Right,
                     Hit::Arrow { forward: false } => Action::Left,
                     _ => Action::Accept,
