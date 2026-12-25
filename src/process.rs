@@ -1,5 +1,6 @@
 //! Runs Eden in its own process group so it can be paused, resumed and closed.
 
+use crate::framegen;
 use std::{
     io,
     os::unix::process::CommandExt,
@@ -30,6 +31,8 @@ pub struct Eden {
     child: Child,
     kill_at: Option<Instant>,
     closing: bool,
+    /// lsfg-vk is in this Eden, so frame generation can be switched now.
+    pub frame_gen: bool,
 }
 
 impl Eden {
@@ -48,8 +51,9 @@ impl Eden {
         for name in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
             command.env_remove(name);
         }
+        let frame_gen = framegen::configure(&mut command);
         let child = command.process_group(0).spawn()?;
-        Ok(Self { child, kill_at: None, closing: false })
+        Ok(Self { child, kill_at: None, closing: false, frame_gen })
     }
 
     fn signal_group(&self, signal: libc::c_int) {
@@ -136,7 +140,7 @@ mod tests {
         };
         assert_eq!(found.len(), 1);
         assert_ne!(found[0], group);
-        let mut eden = Eden { child, kill_at: None, closing: false };
+        let mut eden = Eden { child, kill_at: None, closing: false, frame_gen: false };
         eden.close();
         while eden.poll().is_none() && start.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));

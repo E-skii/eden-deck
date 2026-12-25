@@ -4,6 +4,7 @@ mod art;
 mod config;
 mod controls;
 mod dashboard;
+mod framegen;
 mod gfx;
 mod home;
 mod hotkeys;
@@ -76,6 +77,9 @@ struct App {
     /// The controller last used, and how to set Eden up for it.
     pad: Option<Pad>,
     setup: Setup,
+    frame_gen: framegen::Status,
+    /// A running lsfg-vk download.
+    installing: Option<Receiver<Result<(), &'static str>>>,
     clipboard: ClipboardUtil,
     recent: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
@@ -119,6 +123,8 @@ impl App {
             sign_in: SignIn::default(),
             pad: None,
             setup: Setup::load(),
+            frame_gen: framegen::Status::default(),
+            installing: None,
             clipboard,
             recent: config::load_recent(),
             hidden: config::load_hidden(),
@@ -185,7 +191,13 @@ impl App {
     }
 
     fn reload_ini(&mut self) {
+        self.frame_gen = framegen::status();
         self.ini = fs::read_to_string(self.config.eden_config_path()).unwrap_or_default();
+        // Frame generation is kept apart from Eden's file, but read the same way.
+        if !self.ini.is_empty() {
+            self.ini.push('\n');
+            self.ini.push_str(&framegen::read(&framegen::file()));
+        }
     }
 
     /// Pauses any running game and shows the dashboard.
@@ -562,6 +574,15 @@ impl App {
             Choice::Change { setting, forward } => self.change(setting, forward),
             Choice::ApplyAndRestart => self.switch_to(Some(self.playing.clone())),
             Choice::Setup { forward } => self.change_setup(forward),
+            Choice::FrameGenSetup => {
+                self.frame_gen = framegen::status();
+                if self.frame_gen != framegen::Status::NotInstalled {
+                    self.message = Some(self.frame_gen.help().into());
+                } else if self.installing.is_none() {
+                    self.installing = Some(framegen::install());
+                    self.message = Some("Downloading lsfg-vk...".into());
+                }
+            }
             Choice::FindEden => {
                 if let Screen::Dashboard { from_home } = self.screen {
                     self.browse(Some(from_home));
@@ -571,9 +592,11 @@ impl App {
                 Tile::Resume => self.resume(),
                 Tile::Home => self.go_home(),
                 Tile::Settings => self.dashboard.open(Tab::Settings),
+                Tile::Performance => self.dashboard.open(Tab::Performance),
                 Tile::Controller => self.dashboard.open(Tab::Controller),
                 Tile::CloseGame => self.switch_to(None),
                 Tile::Restart => self.switch_to(Some(self.playing.clone())),
+                Tile::FrameGen => self.cycle_frame_gen(),
                 Tile::Live(key) => {
                     self.resume();
                     self.hotkey = Some((key, Instant::now() + FOCUS_DELAY));
@@ -608,6 +631,9 @@ impl App {
     }
 
     fn value(&self, setting: usize) -> &str {
+        if SETTINGS[setting].key() == settings::FSR_MODE {
+            return settings::fsr_mode(self.value(index_of("resolution_setup")), self.value(index_of("scaling_filter")));
+        }
         self.pending.get(&setting).copied().unwrap_or_else(|| SETTINGS[setting].read(&self.ini))
     }
 
@@ -617,16 +643,74 @@ impl App {
             return;
         }
         let value = SETTINGS[setting].step(self.value(setting), forward);
-        if value != self.value(setting) {
-            self.pending.insert(setting, value);
-            if self.eden.is_none() {
-                self.save_pending();
-                self.reload_ini();
+        if framegen::is_frame_gen(&SETTINGS[setting]) && !framegen::installed() {
+            self.message = Some("Install it first: Settings > Frame gen setup".into());
+            return;
+        }
+        if framegen::is_frame_gen(&SETTINGS[setting]) {
+            if value != self.value(setting) {
+                self.set_frame_gen(setting, value);
             }
+            return;
+        }
+        if value == self.value(setting) {
+            return;
+        }
+        if SETTINGS[setting].key() == settings::FSR_MODE {
+            let (resolution, filter) = (index_of("resolution_setup"), index_of("scaling_filter"));
+            // Only the values on offer can be waiting to be saved.
+            let current = SETTINGS[resolution].choices.iter().find(|c| c.0 == self.value(resolution)).map_or("3", |c| c.0);
+            let (new_resolution, new_filter) = settings::fsr_values(value, current);
+            self.pending.insert(resolution, new_resolution);
+            self.pending.insert(filter, new_filter);
+        } else {
+            self.pending.insert(setting, value);
+        }
+        if self.eden.is_none() {
+            self.save_pending();
+            self.reload_ini();
         }
     }
 
+    /// Saved at once, even during a game: lsfg-vk notices the change.
+    fn set_frame_gen(&mut self, setting: usize, value: &str) {
+        if let Err(error) = framegen::save(&framegen::file(), setting, value) {
+            self.message = Some(format!("Could not save that: {error}"));
+            return;
+        }
+        self.reload_ini();
+        self.message = match &self.eden {
+            _ if self.frame_gen != framegen::Status::Ready => Some(self.frame_gen.help().into()),
+            Some(eden) if !eden.frame_gen => Some("Restart the game once to use frame gen.".into()),
+            _ => None,
+        };
+    }
+
+    /// The Quick Access button: Off, 2x, 3x, 4x and round again.
+    fn cycle_frame_gen(&mut self) {
+        self.frame_gen = framegen::status();
+        if self.frame_gen != framegen::Status::Ready {
+            self.message = Some(match self.frame_gen {
+                framegen::Status::NotInstalled => "Install it first: Settings > Frame gen setup".into(),
+                status => status.help().into(),
+            });
+            return;
+        }
+        let setting = index_of("multiplier");
+        let choices = SETTINGS[setting].choices;
+        let at = choices.iter().position(|c| c.0 == self.value(setting)).unwrap_or(0);
+        self.set_frame_gen(setting, choices[(at + 1) % choices.len()].0);
+    }
+
     fn tick(&mut self) {
+        if let Some(result) = self.installing.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.installing = None;
+            self.frame_gen = framegen::status();
+            self.message = Some(match result {
+                Ok(()) => self.frame_gen.help().into(),
+                Err(error) => error.into(),
+            });
+        }
         if let Some(result) = self.update.as_mut().and_then(Update::poll) {
             self.update = None;
             self.message = Some(result.into());
@@ -750,6 +834,7 @@ impl App {
                                     Tile::Resume => ("Resume", Icon::Play),
                                     Tile::Home => ("Home", Icon::Home),
                                     Tile::Settings => ("Settings", Icon::Gear),
+                                    Tile::Performance => ("Performance", Icon::Gauge),
                                     Tile::Controller => ("Controller", Icon::Pad),
                                     Tile::CloseGame => ("Quit game", Icon::Close),
                                     Tile::Restart => ("Restart", Icon::Restart),
@@ -764,6 +849,13 @@ impl App {
                                     Tile::Live(Hotkey::Mute) => ("Mute", Icon::Mute),
                                     Tile::Live(Hotkey::VolumeDown) => ("Volume -", Icon::VolumeDown),
                                     Tile::Live(Hotkey::VolumeUp) => ("Volume +", Icon::VolumeUp),
+                                    Tile::FrameGen => {
+                                        let label = match self.value(index_of("multiplier")) {
+                                            "1" => "Frame gen off".to_string(),
+                                            times => format!("Frame gen {times}x"),
+                                        };
+                                        return ui::Tile { label, icon: Some(Icon::Play), art: None, warning };
+                                    }
                                     Tile::Recent(r) => {
                                         return ui::Tile {
                                             label: recent[r].title.clone(),
@@ -782,7 +874,7 @@ impl App {
                 let note = self.dashboard.confirming.then(|| "Press A again. Unsaved progress is lost.".to_string());
                 (ui::Panel::Quick { rows, selected }, note, vec![("A", "Select"), ("B", "Back")])
             }
-            tab @ (Tab::Settings | Tab::Controller) => {
+            tab @ (Tab::Settings | Tab::Performance | Tab::Controller) => {
                 let mut rows: Vec<ui::Row> = dashboard::shown_settings(tab)
                     .map(|i| {
                         let s = &SETTINGS[i];
@@ -791,7 +883,11 @@ impl App {
                             label: s.label.into(),
                             value: if known { s.shown(self.value(i)) } else { "-".into() },
                             position: if known { s.position(self.value(i)) } else { None },
-                            changed: self.pending.contains_key(&i),
+                            changed: if s.key() == settings::FSR_MODE {
+                                ["resolution_setup", "scaling_filter"].iter().any(|k| self.pending.contains_key(&index_of(k)))
+                            } else {
+                                self.pending.contains_key(&i)
+                            },
                         }
                     })
                     .collect();
@@ -804,6 +900,8 @@ impl App {
                         position: None,
                         changed: false,
                     });
+                    let value = if self.installing.is_some() { "Installing..." } else { self.frame_gen.label() };
+                    rows.push(ui::Row { label: "Frame gen setup".into(), value: value.into(), position: None, changed: false });
                 }
                 if tab == Tab::Controller {
                     let choices = Setup::choices(&self.config.eden_config_path());
@@ -952,6 +1050,10 @@ fn active_pad(pads: &[GameController], active: Option<u32>) -> Option<Pad> {
     // Eden numbers identical controllers in the order they appear.
     let port = pads[..chosen].iter().filter_map(|p| controls::describe(p, 0)).filter(|p| p.guid == pad.guid).count();
     Some(Pad { port, ..pad })
+}
+
+fn index_of(key: &str) -> usize {
+    SETTINGS.iter().position(|s| s.key() == key).expect("a setting in the table")
 }
 
 fn main() -> Result<(), String> {

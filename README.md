@@ -20,9 +20,18 @@ Access without deleting anything; it stays in **All games**, where **Start** can
 
 - **Quick Access:** resume, quit, restart, screenshot, dock/undock, scaling filter, GPU mode,
   speed limit, mute, volume, and recently played games.
-- **Settings:** resolution, console mode, filter, anti-aliasing, V-Sync, GPU accuracy, async
-  shaders, speed limit and volume. These apply the next time a game starts.
-
+- **Settings:** speed limit, volume, where Eden is and frame generation setup.
+- **Performance:** every video setting: FSR super resolution (one setting for FSR 1 upscaling:
+  **Native** 1x, **Quality** 0.75x, **Performance** 0.5x), resolution, scaling filter, FSR sharpness,
+  anti-aliasing, console mode, V-Sync, GPU accuracy, async shaders, VRAM usage and frame generation.
+  These apply the next time a game starts, except frame generation.
+- **Frame generation:** uses [lsfg-vk](https://lsfg-vk.dev) 2.0, because Eden's own is Android-only.
+  **Settings > Frame gen setup** downloads the official build (checksum verified) into `~/.local`,
+  or leaves an existing install alone. Also buy and install Lossless Scaling on Steam and pick its
+  `lsfg-vk` branch (Properties > Betas). Then choose 2x, 3x or 4x on the Performance tab, or with the
+  **Frame gen** button in Quick Access while a game runs. It switches without a restart, except for a
+  game started before you first used frame generation. Eden Deck keeps its own lsfg-vk settings in
+  `~/.config/eden-deck/lsfg-vk.toml`; once used, they replace other lsfg-vk profiles for Eden.
 - **Controller:** (L1 / R1 to switch tabs) shows the controller detected. **Button setup** is
   **Automatic** (before a game, if player 1 is bound to a different controller than the one you are
   using, it is set up for yours; a swapped A/B layout is kept), **Leave as is**, or one of your saved

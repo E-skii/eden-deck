@@ -1,6 +1,7 @@
 //! Reads and edits the handful of Eden settings shown on the dashboard.
 //! Eden stores each one as `key\default=false` plus `key=value` inside a `[Section]`.
 
+use crate::framegen;
 use std::{fs, io, path::{Path, PathBuf}};
 
 pub struct Setting {
@@ -18,27 +19,60 @@ macro_rules! setting {
     };
 }
 
-/// Settings before this index are on the Settings tab; the rest are on the Controller tab.
-pub const CONTROLLER_FROM: usize = 9;
+/// The table holds the Settings tab, then Performance, then Controller.
+pub const PERFORMANCE_FROM: usize = 2;
+pub const CONTROLLER_FROM: usize = 14;
 
 /// Not one of Eden's keys: whether A/B and X/Y follow their positions on the pad.
 const FACE_BUTTONS: &str = "face_buttons";
 
+/// Not one of Eden's keys: a shortcut that sets the resolution and scaling filter together.
+pub const FSR_MODE: &str = "fsr_mode";
+
+/// (FSR mode, stored resolution) while the FSR filter is on. 3 is 1x, 2 is 0.75x, 1 is 0.5x.
+const FSR_RESOLUTIONS: [(&str, &str); 3] = [("native", "3"), ("quality", "2"), ("performance", "1")];
+
+/// The FSR mode that a resolution and scaling filter add up to.
+pub fn fsr_mode(resolution: &str, filter: &str) -> &'static str {
+    if filter != "6" {
+        return "off";
+    }
+    FSR_RESOLUTIONS.iter().find(|m| m.1 == resolution).map_or("custom", |m| m.0)
+}
+
+/// The resolution and scaling filter to use for an FSR mode, given the current resolution.
+pub fn fsr_values(mode: &str, resolution: &'static str) -> (&'static str, &'static str) {
+    match FSR_RESOLUTIONS.iter().find(|m| m.0 == mode) {
+        Some(found) => (found.1, "6"),
+        // Turning FSR off undoes a lowered resolution, which would otherwise just look soft.
+        None if matches!(resolution, "1" | "2") => ("3", "1"),
+        None => (resolution, "1"),
+    }
+}
+
 // Values follow the enums in Eden's `common/settings`.
 pub const SETTINGS: &[Setting] = &[
-    setting!("Resolution", "Renderer", "resolution_setup", "3",
-        [("1", "0.5x"), ("2", "0.75x"), ("3", "1x"), ("5", "1.5x"), ("6", "2x"), ("7", "3x")]),
-    setting!("Console mode", "System", "use_docked_mode", "1", [("0", "Handheld"), ("1", "Docked")]),
-    setting!("Scaling filter", "Renderer", "scaling_filter", "0",
-        [("0", "Nearest"), ("1", "Bilinear"), ("2", "Bicubic"), ("6", "FSR")]),
-    setting!("Anti-aliasing", "Renderer", "anti_aliasing", "0", [("0", "Off"), ("1", "FXAA"), ("2", "SMAA")]),
-    setting!("V-Sync", "Renderer", "use_vsync", "2", [("0", "Off"), ("1", "Mailbox"), ("2", "On")]),
-    setting!("GPU accuracy", "Renderer", "gpu_accuracy", "1", [("0", "Fast"), ("1", "Accurate")]),
-    setting!("Async shaders", "Renderer", "use_asynchronous_shaders", "false", [("false", "Off"), ("true", "On")]),
     setting!("Speed limit", "Core", "speed_limit", "100",
         [("50", "50%"), ("75", "75%"), ("100", "100%"), ("150", "150%"), ("200", "200%")]),
     setting!("Volume", "Audio", "volume", "100",
         [("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%"), ("125", "125%"), ("150", "150%")]),
+    // Performance tab.
+    setting!("FSR super resolution", "", FSR_MODE, "off",
+        [("off", "Off"), ("native", "Native"), ("quality", "Quality"), ("performance", "Performance")]),
+    setting!("Resolution", "Renderer", "resolution_setup", "3",
+        [("1", "0.5x"), ("2", "0.75x"), ("3", "1x"), ("5", "1.5x"), ("6", "2x"), ("7", "3x")]),
+    setting!("Scaling filter", "Renderer", "scaling_filter", "0",
+        [("0", "Nearest"), ("1", "Bilinear"), ("2", "Bicubic"), ("6", "FSR")]),
+    setting!("FSR sharpness", "Renderer", "fsr_sharpening_slider", "25",
+        [("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%"), ("150", "150%"), ("200", "200%")]),
+    setting!("Anti-aliasing", "Renderer", "anti_aliasing", "0", [("0", "Off"), ("1", "FXAA"), ("2", "SMAA")]),
+    setting!("Console mode", "System", "use_docked_mode", "1", [("0", "Handheld"), ("1", "Docked")]),
+    setting!("V-Sync", "Renderer", "use_vsync", "2", [("0", "Off"), ("1", "Mailbox"), ("2", "On")]),
+    setting!("GPU accuracy", "Renderer", "gpu_accuracy", "1", [("0", "Fast"), ("1", "Accurate")]),
+    setting!("Async shaders", "Renderer", "use_asynchronous_shaders", "false", [("false", "Off"), ("true", "On")]),
+    setting!("VRAM usage", "Renderer", "vram_usage_mode", "0", [("0", "Conservative"), ("1", "Aggressive")]),
+    setting!("Frame generation", framegen::SECTION, "multiplier", "1", [("1", "Off"), ("2", "2x"), ("3", "3x"), ("4", "4x")]),
+    setting!("Frame gen detail", framegen::SECTION, "flow_scale", "0.75", [("0.5", "50%"), ("0.75", "75%"), ("1.0", "100%")]),
     // Controller tab, for player 1.
     setting!("Controller type", "Controls", "player_0_type", "0",
         [("0", "Pro Controller"), ("1", "Joy-Con pair"), ("2", "Left Joy-Con"), ("3", "Right Joy-Con"), ("4", "Handheld")]),
@@ -50,6 +84,14 @@ pub const SETTINGS: &[Setting] = &[
 ];
 
 impl Setting {
+    pub fn key(&self) -> &'static str {
+        self.key
+    }
+
+    pub fn section(&self) -> &'static str {
+        self.section
+    }
+
     /// The stored value in `ini`, falling back to Eden's default.
     pub fn read<'a>(&self, ini: &'a str) -> &'a str {
         if self.key == FACE_BUTTONS {
@@ -229,7 +271,7 @@ pub fn set_lines(ini: &str, section: &str, entries: &[(String, String)]) -> Stri
     lines.join("\n") + "\n"
 }
 
-/// Applies `changes` (setting index, value) to the file.
+/// Applies `changes` (setting index, value) to Eden's file.
 pub fn save(path: &Path, changes: &[(usize, &str)]) -> io::Result<()> {
     edit(path, |ini| changes.iter().fold(ini.to_string(), |ini, &(i, value)| SETTINGS[i].write(&ini, value)))
 }
@@ -394,6 +436,17 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), changed);
         fs::remove_file(file.with_extension("ini.eden-deck.bak")).unwrap();
         fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn fsr_modes_set_resolution_and_filter() {
+        for mode in ["native", "quality", "performance"] {
+            let (resolution, filter) = fsr_values(mode, "6");
+            assert_eq!(fsr_mode(resolution, filter), mode);
+        }
+        assert_eq!(fsr_values("off", "2"), ("3", "1"));
+        assert_eq!(fsr_values("off", "6"), ("6", "1"));
+        assert_eq!(fsr_mode("6", "6"), "custom");
     }
 
     #[test]

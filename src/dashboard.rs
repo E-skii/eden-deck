@@ -1,6 +1,6 @@
 //! What is on the dashboard and how the controller moves around it.
 
-use crate::{hotkeys::Hotkey, input::Action, settings::{CONTROLLER_FROM, SETTINGS}};
+use crate::{hotkeys::Hotkey, input::Action, settings::{CONTROLLER_FROM, PERFORMANCE_FROM, SETTINGS}};
 
 /// How many recently played games the panel shows.
 pub const RECENT: usize = 3;
@@ -10,10 +10,12 @@ pub enum Tile {
     Resume,
     Home,
     Settings,
+    Performance,
     Controller,
     Restart,
     CloseGame,
     Live(Hotkey),
+    FrameGen,
     OpenEden,
     Rescan,
     Exit,
@@ -25,10 +27,11 @@ pub enum Tab {
     #[default]
     Quick,
     Settings,
+    Performance,
     Controller,
 }
 
-pub const TABS: [Tab; 3] = [Tab::Quick, Tab::Settings, Tab::Controller];
+pub const TABS: [Tab; 4] = [Tab::Quick, Tab::Settings, Tab::Performance, Tab::Controller];
 
 /// What the player asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,6 +43,7 @@ pub enum Choice {
     FindEden,
     /// Step through the ways of setting up the controller.
     Setup { forward: bool },
+    FrameGenSetup,
 }
 
 #[derive(Default)]
@@ -56,14 +60,14 @@ pub fn rows(playing: bool, recent: usize) -> Vec<Vec<Tile>> {
     let mut rows = if playing {
         vec![
             vec![Resume],
-            vec![Home, Settings, Controller, Restart],
+            vec![Home, Settings, Performance, Controller, Restart],
             vec![CloseGame, Exit],
             vec![Live(Screenshot), Live(Docked), Live(SpeedLimit)],
-            vec![Live(Filter), Live(GpuMode)],
+            vec![Live(Filter), Live(GpuMode), FrameGen],
             vec![Live(VolumeDown), Live(Mute), Live(VolumeUp)],
         ]
     } else {
-        vec![vec![Home], vec![Settings, Controller, OpenEden], vec![Rescan, Exit]]
+        vec![vec![Home], vec![Settings, Performance, Controller, OpenEden], vec![Rescan, Exit]]
     };
     if recent > 0 {
         rows.push((0..recent.min(RECENT)).map(Recent).collect());
@@ -73,7 +77,11 @@ pub fn rows(playing: bool, recent: usize) -> Vec<Vec<Tile>> {
 
 /// Which of `SETTINGS` a tab lists.
 pub fn shown_settings(tab: Tab) -> std::ops::Range<usize> {
-    if tab == Tab::Controller { CONTROLLER_FROM..SETTINGS.len() } else { 0..CONTROLLER_FROM }
+    match tab {
+        Tab::Controller => CONTROLLER_FROM..SETTINGS.len(),
+        Tab::Performance => PERFORMANCE_FROM..CONTROLLER_FROM,
+        _ => 0..PERFORMANCE_FROM,
+    }
 }
 
 /// Moves a flat index around rows of different lengths, keeping the column where possible.
@@ -126,10 +134,16 @@ impl Dashboard {
                 self.selected = navigate(&rows, self.selected, action);
                 None
             }
-            Tab::Settings | Tab::Controller => {
+            Tab::Settings | Tab::Performance | Tab::Controller => {
                 let shown = shown_settings(self.tab);
-                // After the settings comes one more row: where Eden is, or the controller setup.
-                let rows = shown.len() + 1 + usize::from(playing);
+                // Rows after the settings: where Eden is and frame generation setup, or the
+                // controller setup.
+                let extra = match self.tab {
+                    Tab::Settings => 2,
+                    Tab::Controller => 1,
+                    _ => 0,
+                };
+                let rows = shown.len() + extra + usize::from(playing);
                 let row = self.selected.min(rows - 1);
                 match action {
                     Action::Up => self.selected = (row + rows - 1) % rows,
@@ -138,10 +152,13 @@ impl Dashboard {
                         return Some(Choice::Change { setting: shown.start + row, forward: action != Action::Left });
                     }
                     Action::Accept if row == shown.len() && self.tab == Tab::Settings => return Some(Choice::FindEden),
+                    Action::Accept if row == shown.len() + 1 && self.tab == Tab::Settings => {
+                        return Some(Choice::FrameGenSetup);
+                    }
                     Action::Left | Action::Right | Action::Accept if row == shown.len() && self.tab == Tab::Controller => {
                         return Some(Choice::Setup { forward: action != Action::Left });
                     }
-                    Action::Accept if row > shown.len() => return self.confirmed(Choice::ApplyAndRestart, needs_confirm),
+                    Action::Accept if row >= shown.len() + extra => return self.confirmed(Choice::ApplyAndRestart, needs_confirm),
                     _ => {}
                 }
                 None
