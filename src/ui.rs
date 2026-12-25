@@ -67,6 +67,8 @@ pub enum Screen {
     Library { cards: Vec<Card>, selected: usize, settings_focused: bool },
     /// The slide-in quick access and settings panel, over the current game's artwork.
     Panel { heading: String, subtitle: String, art: Option<PathBuf>, panel: Panel },
+    Dialog { title: String, lines: Vec<String>, buttons: Vec<String>, selected: usize },
+    Browser { folder: String, entries: Vec<(Icon, String)>, selected: usize },
 }
 
 #[derive(PartialEq, Clone)]
@@ -198,6 +200,8 @@ impl Painter {
             Screen::Home { .. } => 1,
             Screen::Library { .. } => 2,
             Screen::Panel { .. } => 3,
+            Screen::Dialog { .. } => 4,
+            Screen::Browser { .. } => 5,
         };
         if kind != self.last {
             self.motion = Motion::default();
@@ -210,18 +214,20 @@ impl Painter {
                 self.library(f, cards, *selected, *settings_focused, dt)
             }
             Screen::Panel { heading, subtitle, art, panel } => self.panel(f, heading, subtitle, art.as_ref(), panel, dt),
+            Screen::Dialog { title, lines, buttons, selected } => self.dialog(f, title, lines, buttons, *selected, dt),
+            Screen::Browser { folder, entries, selected } => self.browser(f, folder, entries, *selected, dt),
         }
         let in_panel = kind == 3;
         self.status(f, view, matches!(&view.screen, Screen::Home { focus: Focus::Settings, .. }
-            | Screen::Library { settings_focused: true, .. }), in_panel);
+            | Screen::Library { settings_focused: true, .. }), in_panel, kind < 3);
         self.footer(f, view, in_panel);
         self.motion.moving
     }
 
-    fn status(&mut self, f: &mut Frame, view: &View, settings_focused: bool, in_panel: bool) {
+    fn status(&mut self, f: &mut Frame, view: &View, settings_focused: bool, in_panel: bool, gear: bool) {
         let fonts = &mut self.fonts;
         let mut right = 1224.0;
-        if !in_panel {
+        if gear {
             let button = Rect::new(right - 52.0, 30.0, 52.0, 52.0);
             f.fill(button, 26.0, if settings_focused { ACCENT } else { CARD });
             f.ring(button, 26.0, 1.5, EDGE);
@@ -232,7 +238,7 @@ impl Painter {
             }
             f.icon(Icon::Gear, button.center(), 26.0, TEXT);
             right = button.x - 24.0;
-        } else {
+        } else if in_panel {
             // The panel covers the right side, so the clock moves left.
             let width = Frame::measure(fonts, &view.clock, 22.0, Weight::Medium);
             right = 56.0 + width + if view.battery.is_some() { 92.0 } else { 0.0 };
@@ -486,27 +492,31 @@ impl Painter {
             Panel::Settings { rows, apply, selected, warning } => {
                 let mut focused = None;
                 for (i, row) in rows.iter().enumerate() {
-                    let r = Rect::new(left, 106.0 + i as f32 * 62.0, width, 54.0);
+                    let r = Rect::new(left, 100.0 + i as f32 * 56.0, width, 50.0);
                     let active = i == *selected;
                     f.fill(r, 16.0, if active { ACCENT.alpha(0.32) } else { CARD });
                     if row.changed {
-                        f.circle((r.x + 14.0, r.y + 27.0), 4.0, ACCENT_2);
+                        f.circle((r.x + 14.0, r.y + 25.0), 4.0, ACCENT_2);
                     }
-                    f.text(fonts, &row.label, r.x + 28.0, r.y + 18.0, 18.0, Weight::Medium, TEXT, 260.0);
+                    f.text(fonts, &row.label, r.x + 28.0, r.y + 15.0, 18.0, Weight::Medium, TEXT, 260.0);
                     let value_width = Frame::measure(fonts, &row.value, 17.0, Weight::Bold);
                     let right = r.x + r.w - 40.0;
-                    let value_y = if row.position.is_some() { r.y + 11.0 } else { r.y + 18.0 };
+                    let value_y = if row.position.is_some() { r.y + 8.0 } else { r.y + 16.0 };
                     f.text(fonts, &row.value, right - value_width, value_y, 17.0, Weight::Bold, TEXT, value_width + 2.0);
                     if let Some((at, count)) = row.position {
                         for dot in 0..count {
                             let x = right - (count - dot) as f32 * 13.0 + 7.0;
                             let color = if dot == at { ACCENT_2 } else { TEXT.alpha(0.22) };
-                            f.circle((x, r.y + 40.0), 3.5, color);
+                            f.circle((x, r.y + 37.0), 3.5, color);
                         }
                     }
                     if active {
-                        let cy = r.y + 27.0;
+                        let cy = r.y + 25.0;
                         for (x, way) in [(right - value_width.max(96.0) - 22.0, -1.0), (right + 18.0, 1.0)] {
+                            // A row without choices only opens something, so it points right.
+                            if row.position.is_none() && way < 0.0 {
+                                continue;
+                            }
                             f.line((x - 4.0 * way, cy - 7.0), (x + 3.0 * way, cy), 2.5, TEXT);
                             f.line((x + 3.0 * way, cy), (x - 4.0 * way, cy + 7.0), 2.5, TEXT);
                         }
@@ -533,6 +543,64 @@ impl Painter {
                     focus_ring(f, Rect { x: r.x + offset, ..r }, 16.0);
                 }
             }
+        }
+    }
+
+    fn dialog(&mut self, f: &mut Frame, title: &str, lines: &[String], buttons: &[String], selected: usize, dt: f32) {
+        self.art.backdrop(f, None, "Eden Deck");
+        let fonts = &mut self.fonts;
+        let card = Rect::new(240.0, 150.0, 800.0, 470.0);
+        f.glow(card, 32.0, 60.0, Color(0, 0, 0, 170));
+        f.fill(card, 32.0, PANEL.alpha(0.97));
+        f.ring(card, 32.0, 1.5, EDGE);
+        let badge = Rect::new(604.0, 190.0, 72.0, 72.0);
+        f.gradient(badge, 36.0, ACCENT, ACCENT_2);
+        f.icon(Icon::Folder, badge.center(), 36.0, TEXT);
+        centered(f, fonts, title, card, 290.0, 34.0, Weight::Bold, TEXT);
+        for (i, line) in lines.iter().enumerate() {
+            centered(f, fonts, line, card.grow(-30.0), 354.0 + i as f32 * 32.0, 19.0, Weight::Regular, MUTED);
+        }
+        let width = (720.0 - 16.0 * (buttons.len() as f32 - 1.0)) / buttons.len() as f32;
+        let mut focused = None;
+        for (i, label) in buttons.iter().enumerate() {
+            let r = Rect::new(280.0 + i as f32 * (width + 16.0), 508.0, width, 64.0);
+            if i == selected {
+                f.gradient(r, 32.0, ACCENT, Color::rgb(88, 70, 210));
+                focused = Some(r);
+            } else {
+                f.fill(r, 32.0, CARD);
+                f.ring(r, 32.0, 1.0, EDGE);
+            }
+            centered(f, fonts, label, r, r.y + 22.0, 19.0, Weight::Medium, TEXT);
+        }
+        if let Some(target) = focused {
+            let r = self.motion.ring(target, dt);
+            focus_ring(f, r, 32.0);
+        }
+    }
+
+    fn browser(&mut self, f: &mut Frame, folder: &str, entries: &[(Icon, String)], selected: usize, dt: f32) {
+        self.art.backdrop(f, None, "Eden Deck");
+        let fonts = &mut self.fonts;
+        f.text(fonts, "Find your Eden AppImage", 56.0, 40.0, 32.0, Weight::Bold, TEXT, 700.0);
+        f.text(fonts, folder, 56.0, 92.0, 18.0, Weight::Medium, MUTED, 1168.0);
+        const VISIBLE: usize = 9;
+        let first = (selected + 1).saturating_sub(VISIBLE);
+        let mut focused = None;
+        for (line, (i, (icon, name))) in entries.iter().enumerate().skip(first).take(VISIBLE).enumerate() {
+            let r = Rect::new(56.0, 128.0 + line as f32 * 62.0, 1168.0, 54.0);
+            if i == selected {
+                f.fill(r, 16.0, ACCENT.alpha(0.4));
+                focused = Some(r);
+            } else {
+                f.fill(r, 16.0, CARD);
+            }
+            f.icon(*icon, (r.x + 34.0, r.y + 27.0), 24.0, if *icon == Icon::Play { ACCENT_2 } else { TEXT });
+            f.text(fonts, name, r.x + 66.0, r.y + 17.0, 19.0, Weight::Medium, TEXT, r.w - 90.0);
+        }
+        if let Some(target) = focused {
+            let r = self.motion.ring(target, dt);
+            focus_ring(f, r, 16.0);
         }
     }
 }

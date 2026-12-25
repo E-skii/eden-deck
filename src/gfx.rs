@@ -118,6 +118,8 @@ pub enum Icon {
     Refresh,
     Grid,
     Window,
+    Folder,
+    Up,
 }
 
 pub struct Fonts {
@@ -388,6 +390,11 @@ impl Frame {
                 for (x, y) in [(3.0, 3.0), (13.5, 3.0), (3.0, 13.5), (13.5, 13.5)] {
                     self.ring(r(x, y, 7.5, 7.5), 1.5 * u, w, color);
                 }
+            }
+            Icon::Folder => path(self, &[(3.0, 19.0), (3.0, 5.0), (9.0, 5.0), (12.0, 8.0), (21.0, 8.0), (21.0, 19.0), (3.0, 19.0)]),
+            Icon::Up => {
+                path(self, &[(12.0, 20.0), (12.0, 5.0)]);
+                path(self, &[(5.0, 11.0), (12.0, 4.0), (19.0, 11.0)]);
             }
             Icon::Window => {
                 self.ring(r(3.0, 4.0, 18.0, 16.0), 3.0 * u, w, color);

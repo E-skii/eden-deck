@@ -31,6 +31,12 @@ tiles. Settings are written to `~/.config/eden/qt-config.ini`; the original is k
 4. In Desktop Mode, use Steam > Add a Non-Steam Game, then run it from Gaming Mode.
    Choose a gamepad controller layout.
 
+## Finding Eden
+
+Eden Deck uses the AppImage you chose, or looks for `Eden*.AppImage` in `~/Applications`, then
+`~/Downloads` and `~/Emulation/tools`. If there is none it asks, with a file browser. Change it later
+under **Settings > Eden AppImage**.
+
 ## Other locations
 
 Optional, in `~/.config/eden-deck/config.toml`:

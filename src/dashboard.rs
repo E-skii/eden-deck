@@ -33,6 +33,7 @@ pub enum Choice {
     Tile(Tile),
     Change { setting: usize, forward: bool },
     ApplyAndRestart,
+    FindEden,
 }
 
 #[derive(Default)]
@@ -87,9 +88,10 @@ impl Dashboard {
         *self = Self { tab, ..Self::default() };
     }
 
-    /// Rows on the settings tab; a running game adds "Apply and restart".
+    /// Rows on the settings tab: Eden's settings, then where Eden is, and while a game
+    /// runs "Apply and restart".
     pub fn setting_rows(playing: bool) -> usize {
-        SETTINGS.len() + usize::from(playing)
+        SETTINGS.len() + 1 + usize::from(playing)
     }
 
     /// `needs_confirm` says which choices would lose unsaved progress.
@@ -127,6 +129,7 @@ impl Dashboard {
                     Action::Left | Action::Right | Action::Accept if setting < SETTINGS.len() => {
                         return Some(Choice::Change { setting, forward: action != Action::Left });
                     }
+                    Action::Accept if setting == SETTINGS.len() => return Some(Choice::FindEden),
                     Action::Accept => return self.confirmed(Choice::ApplyAndRestart, needs_confirm),
                     _ => {}
                 }

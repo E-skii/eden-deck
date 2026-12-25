@@ -1,7 +1,7 @@
 //! Settings, Eden discovery and game scanning.
 
 use serde::Deserialize;
-use std::{env, fs, path::{Path, PathBuf}};
+use std::{env, fs, os::unix::fs::PermissionsExt, path::{Path, PathBuf}};
 
 const GAME_EXTENSIONS: [&str; 4] = ["nsp", "xci", "nca", "nro"];
 const MAX_DEPTH: usize = 3;
@@ -25,7 +25,7 @@ pub struct Game {
     pub art: Option<PathBuf>,
 }
 
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
@@ -59,19 +59,37 @@ impl Config {
         })
     }
 
+    /// The chosen AppImage if it is still there, otherwise the usual places in order.
     pub fn find_eden(&self) -> Option<PathBuf> {
-        if let Some(path) = &self.eden {
-            return Some(expand(path)).filter(|p| p.is_file());
-        }
-        let appimage = ["Applications", "Downloads", "Emulation/tools"]
-            .iter()
-            .filter_map(|dir| fs::read_dir(home().join(dir)).ok())
-            .flat_map(|entries| entries.flatten().map(|e| e.path()))
-            .filter(|p| p.is_file() && is_eden_appimage(p))
-            .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-        appimage.or_else(|| {
+        let chosen = self.eden.as_deref().map(expand).filter(|p| p.is_file());
+        chosen.or_else(|| find_eden_in(&home())).or_else(|| {
             env::split_paths(&env::var_os("PATH")?).map(|d| d.join("eden")).find(|p| p.is_file())
         })
+    }
+
+    /// Remembers the AppImage picked in the launcher, keeping the rest of config.toml.
+    pub fn choose_eden(&mut self, eden: &Path) -> Result<(), String> {
+        let failed = |e: std::io::Error| format!("Could not save the choice: {e}");
+        let path = config_path();
+        let old = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(failed(e)),
+        };
+        toml::from_str::<Config>(&old).map_err(|_| "config.toml has a mistake in it. Fix or delete it first.".to_string())?;
+        let text = eden.to_str().ok_or("That file name has characters that cannot be saved.")?;
+        // An AppImage that was just downloaded is often not executable yet.
+        let mut permissions = fs::metadata(eden).map_err(failed)?.permissions();
+        if permissions.mode() & 0o100 == 0 {
+            permissions.set_mode(permissions.mode() | 0o100);
+            fs::set_permissions(eden, permissions).map_err(failed)?;
+        }
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(failed)?;
+        }
+        fs::write(&path, with_eden(&old, text)).map_err(failed)?;
+        self.eden = Some(eden.to_path_buf());
+        Ok(())
     }
 
     pub fn scan_games(&self) -> Vec<Game> {
@@ -159,9 +177,49 @@ fn title_id(stem: &str) -> Option<String> {
         .map(str::to_ascii_uppercase)
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().to_lowercase()
+}
+
+/// Any AppImage except our own.
+pub fn is_appimage(path: &Path) -> bool {
+    let name = file_name(path);
+    name.ends_with(".appimage") && !name.starts_with("eden-deck")
+}
+
 fn is_eden_appimage(path: &Path) -> bool {
-    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-    name.starts_with("eden") && name.ends_with(".appimage") && !name.starts_with("eden-deck")
+    is_appimage(path) && file_name(path).starts_with("eden")
+}
+
+/// `~/Applications` is the recommended spot and wins; within a folder, the newest file does.
+fn find_eden_in(home: &Path) -> Option<PathBuf> {
+    ["Applications", "Downloads", "Emulation/tools"].iter().find_map(|dir| {
+        fs::read_dir(home.join(dir))
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && is_eden_appimage(p))
+            .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+    })
+}
+
+/// Mounted cards: `/run/media/<label>` or `/run/media/<user>/<label>`.
+pub fn sd_cards() -> Vec<PathBuf> {
+    subdirs(Path::new("/run/media"))
+        .into_iter()
+        .flat_map(|first| {
+            let inner = subdirs(&first);
+            // A user folder holds cards; a card holds game or system folders.
+            if first.file_name().is_some_and(|n| Some(n) == env::var_os("USER").as_deref()) { inner } else { vec![first] }
+        })
+        .collect()
+}
+
+/// `config` with its `eden` line replaced.
+fn with_eden(config: &str, eden: &str) -> String {
+    let mut lines = vec![format!("eden = {}", toml::Value::String(eden.into()))];
+    lines.extend(config.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != "eden")).map(String::from));
+    lines.join("\n") + "\n"
 }
 
 /// Display title for a launchable game file, or `None` for anything else (including updates and DLC).
@@ -197,6 +255,14 @@ mod tests {
         assert_eq!(game_title(Path::new("Cool Game [0100ABC][v0].nsp")).as_deref(), Some("Cool Game"));
         assert_eq!(game_title(Path::new("Cool Game [UPD][v1].nsp")), None);
         assert_eq!(game_title(Path::new("notes.txt")), None);
+    }
+
+    #[test]
+    fn choosing_eden_keeps_other_settings() {
+        let changed = with_eden("eden = \"/old\"\neden_config = \"/c\"\n", "/new \"x\"/Eden.AppImage");
+        let config: Config = toml::from_str(&changed).unwrap();
+        assert_eq!(config.eden.as_deref(), Some(Path::new("/new \"x\"/Eden.AppImage")));
+        assert_eq!(config.eden_config.as_deref(), Some(Path::new("/c")));
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod gfx;
 mod home;
 mod hotkeys;
 mod input;
+mod picker;
 mod process;
 mod settings;
 mod status;
@@ -17,6 +18,7 @@ use gfx::{Frame, Icon};
 use home::{DockButton, Focus, Home, HomeChoice};
 use hotkeys::Hotkey;
 use input::{Action, Input};
+use picker::{Kind, Picked, Picker};
 use process::Eden;
 use sdl2::{event::Event, pixels::PixelFormatEnum, render::Canvas, video::Window, VideoSubsystem};
 use settings::SETTINGS;
@@ -37,7 +39,13 @@ enum Screen {
     /// Eden is in front and the launcher has no window.
     Game,
     Dashboard { from_home: bool },
+    /// Asks for the Eden AppImage when it cannot be found.
+    Setup,
+    /// The file browser, and the dashboard to return to (`None` means setup).
+    Browse { dashboard_from_home: Option<bool> },
 }
+
+const SETUP_BUTTONS: [&str; 3] = ["Find Eden", "Check again", "Not now"];
 
 struct App {
     games: Vec<Game>,
@@ -54,6 +62,8 @@ struct App {
     dashboard: Dashboard,
     screen: Screen,
     home: Home,
+    picker: Option<Picker>,
+    setup_button: usize,
     /// A home screen action waiting for a second press.
     confirm: Option<Confirm>,
     hotkey: Option<(Hotkey, Instant)>,
@@ -66,6 +76,8 @@ impl App {
             Ok(config) => (config, None),
             Err(error) => (Config::default(), Some(error)),
         };
+        // Look in the usual places before asking.
+        let screen = if config.find_eden().is_some() { Screen::Home } else { Screen::Setup };
         Self {
             games: config.scan_games(),
             recent: config::load_recent(),
@@ -76,7 +88,9 @@ impl App {
             pending: BTreeMap::new(),
             ini: String::new(),
             dashboard: Dashboard::default(),
-            screen: Screen::Home,
+            screen,
+            picker: None,
+            setup_button: 0,
             home: Home::default(),
             confirm: None,
             hotkey: None,
@@ -151,7 +165,8 @@ impl App {
     fn launch(&mut self, game: Option<PathBuf>) {
         self.save_pending();
         let Some(program) = self.config.find_eden() else {
-            self.message = Some("Eden not found. Put its AppImage in ~/Applications or set it in config.toml.".into());
+            self.screen = Screen::Setup;
+            self.setup_button = 0;
             return;
         };
         match Eden::launch(&program, game.as_deref()) {
@@ -192,6 +207,10 @@ impl App {
     /// Returns false when the launcher should exit.
     fn handle(&mut self, action: Action) -> bool {
         match (self.screen, action) {
+            (Screen::Setup, Action::Menu) => {}
+            (Screen::Setup, _) => self.handle_setup(action),
+            (Screen::Browse { dashboard_from_home }, Action::Menu) => self.close_browser(dashboard_from_home),
+            (Screen::Browse { dashboard_from_home }, _) => self.handle_browser(action, dashboard_from_home),
             (Screen::Dashboard { .. }, Action::Menu) => self.close_dashboard(),
             (_, Action::Menu) => self.open_dashboard(Tab::Quick),
             (Screen::Dashboard { .. }, _) => return self.handle_dashboard(action),
@@ -200,6 +219,59 @@ impl App {
             (Screen::Game, _) => {} // the controller belongs to the game
         }
         true
+    }
+
+    fn handle_setup(&mut self, action: Action) {
+        match action {
+            Action::Left => self.setup_button = self.setup_button.saturating_sub(1),
+            Action::Right => self.setup_button = (self.setup_button + 1).min(SETUP_BUTTONS.len() - 1),
+            Action::Cancel => self.go_home(),
+            Action::Accept => match self.setup_button {
+                0 => self.browse(None),
+                1 => match self.config.find_eden() {
+                    Some(_) => {
+                        self.go_home();
+                        self.message = Some("Eden found".into());
+                    }
+                    None => self.message = Some("Still not there. Try Find Eden.".into()),
+                },
+                _ => self.go_home(),
+            },
+            _ => {}
+        }
+    }
+
+    /// Opens the file browser near the current AppImage, or in the home folder.
+    fn browse(&mut self, dashboard_from_home: Option<bool>) {
+        let start = self.config.find_eden().and_then(|p| p.parent().map(Path::to_path_buf));
+        self.picker = Some(Picker::open(start.unwrap_or_else(config::home)));
+        self.screen = Screen::Browse { dashboard_from_home };
+        self.message = None;
+    }
+
+    fn close_browser(&mut self, dashboard_from_home: Option<bool>) {
+        self.picker = None;
+        self.screen = match dashboard_from_home {
+            Some(from_home) => Screen::Dashboard { from_home },
+            None => Screen::Setup,
+        };
+    }
+
+    fn handle_browser(&mut self, action: Action, dashboard_from_home: Option<bool>) {
+        match self.picker.as_mut().and_then(|p| p.handle(action)) {
+            Some(Picked::Closed) => self.close_browser(dashboard_from_home),
+            Some(Picked::File(path)) => match self.config.choose_eden(&path) {
+                Ok(()) => {
+                    self.close_browser(dashboard_from_home);
+                    if dashboard_from_home.is_none() {
+                        self.go_home();
+                    }
+                    self.message = Some("Eden location saved".into());
+                }
+                Err(error) => self.message = Some(error),
+            },
+            None => {}
+        }
     }
 
     /// Returns false when the launcher should exit.
@@ -278,6 +350,11 @@ impl App {
             Choice::Close => self.close_dashboard(),
             Choice::Change { setting, forward } => self.change(setting, forward),
             Choice::ApplyAndRestart => self.switch_to(Some(self.playing.clone())),
+            Choice::FindEden => {
+                if let Screen::Dashboard { from_home } = self.screen {
+                    self.browse(Some(from_home));
+                }
+            }
             Choice::Tile(tile) => match tile {
                 Tile::Resume => self.resume(),
                 Tile::Home => self.go_home(),
@@ -461,7 +538,7 @@ impl App {
                 (ui::Panel::Quick { rows, selected }, note, vec![("A", "Select"), ("B", "Back")])
             }
             Tab::Settings => {
-                let rows = SETTINGS
+                let mut rows: Vec<ui::Row> = SETTINGS
                     .iter()
                     .enumerate()
                     .map(|(i, s)| {
@@ -474,6 +551,14 @@ impl App {
                         }
                     })
                     .collect();
+                let eden = self.config.find_eden();
+                let name = eden.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+                rows.push(ui::Row {
+                    label: "Eden AppImage".into(),
+                    value: name.unwrap_or_else(|| "Not found".into()),
+                    position: None,
+                    changed: false,
+                });
                 let apply = playing.then(|| {
                     let label = if self.dashboard.confirming { "Press A again to restart" } else { "Apply and restart game" };
                     label.to_string()
@@ -493,8 +578,46 @@ impl App {
         (ui::Screen::Panel { heading, subtitle: subtitle.into(), art, panel }, note, hints)
     }
 
+    fn setup_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
+        let screen = ui::Screen::Dialog {
+            title: "Where is Eden?".into(),
+            lines: vec![
+                "Eden Deck needs the Eden emulator, which you install separately.".into(),
+                "Put its AppImage in your Applications folder, or choose where it is.".into(),
+            ],
+            buttons: SETUP_BUTTONS.map(String::from).to_vec(),
+            selected: self.setup_button,
+        };
+        (screen, None, vec![("A", "Select"), ("B", "Not now")])
+    }
+
+    fn browser_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
+        let Some(picker) = &self.picker else { return self.setup_view() };
+        let entries = picker
+            .entries
+            .iter()
+            .map(|e| {
+                let icon = match e.kind {
+                    Kind::Parent => Icon::Up,
+                    Kind::Folder => Icon::Folder,
+                    Kind::AppImage => Icon::Play,
+                };
+                (icon, e.name.clone())
+            })
+            .collect();
+        let screen = ui::Screen::Browser {
+            folder: picker.dir.display().to_string(),
+            entries,
+            selected: picker.selected,
+        };
+        let note = picker.unreadable.then(|| "This folder cannot be opened.".to_string());
+        (screen, note, vec![("A", "Open / choose"), ("B", "Back")])
+    }
+
     fn view(&self) -> ui::View {
         let (screen, note, hints) = match self.screen {
+            Screen::Setup => self.setup_view(),
+            Screen::Browse { .. } => self.browser_view(),
             Screen::Dashboard { .. } => self.panel_view(),
             _ => self.home_view(),
         };
