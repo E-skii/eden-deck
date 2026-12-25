@@ -1,6 +1,6 @@
 //! What is on the dashboard and how the controller moves around it.
 
-use crate::{hotkeys::Hotkey, input::Action, settings::SETTINGS};
+use crate::{hotkeys::Hotkey, input::Action, settings::{CONTROLLER_FROM, SETTINGS}};
 
 /// How many recently played games the panel shows.
 pub const RECENT: usize = 3;
@@ -10,6 +10,7 @@ pub enum Tile {
     Resume,
     Home,
     Settings,
+    Controller,
     Restart,
     CloseGame,
     Live(Hotkey),
@@ -24,7 +25,10 @@ pub enum Tab {
     #[default]
     Quick,
     Settings,
+    Controller,
 }
+
+pub const TABS: [Tab; 3] = [Tab::Quick, Tab::Settings, Tab::Controller];
 
 /// What the player asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,19 +54,24 @@ pub fn rows(playing: bool, recent: usize) -> Vec<Vec<Tile>> {
     let mut rows = if playing {
         vec![
             vec![Resume],
-            vec![Home, Settings, Restart],
+            vec![Home, Settings, Controller, Restart],
             vec![CloseGame, Exit],
             vec![Live(Screenshot), Live(Docked), Live(SpeedLimit)],
             vec![Live(Filter), Live(GpuMode)],
             vec![Live(VolumeDown), Live(Mute), Live(VolumeUp)],
         ]
     } else {
-        vec![vec![Home], vec![Settings, OpenEden], vec![Rescan, Exit]]
+        vec![vec![Home], vec![Settings, Controller, OpenEden], vec![Rescan, Exit]]
     };
     if recent > 0 {
         rows.push((0..recent.min(RECENT)).map(Recent).collect());
     }
     rows
+}
+
+/// Which of `SETTINGS` a tab lists.
+pub fn shown_settings(tab: Tab) -> std::ops::Range<usize> {
+    if tab == Tab::Controller { CONTROLLER_FROM..SETTINGS.len() } else { 0..CONTROLLER_FROM }
 }
 
 /// Moves a flat index around rows of different lengths, keeping the column where possible.
@@ -88,12 +97,6 @@ impl Dashboard {
         *self = Self { tab, ..Self::default() };
     }
 
-    /// Rows on the settings tab: Eden's settings, then where Eden is, and while a game
-    /// runs "Apply and restart".
-    pub fn setting_rows(playing: bool) -> usize {
-        SETTINGS.len() + 1 + usize::from(playing)
-    }
-
     /// `needs_confirm` says which choices would lose unsaved progress.
     pub fn handle(&mut self, action: Action, playing: bool, recent: usize,
                   needs_confirm: impl Fn(Choice) -> bool) -> Option<Choice> {
@@ -101,7 +104,8 @@ impl Dashboard {
             return Some(Choice::Close);
         }
         if matches!(action, Action::PageUp | Action::PageDown) {
-            self.tab = if action == Action::PageUp { Tab::Quick } else { Tab::Settings };
+            let at = TABS.iter().position(|&t| t == self.tab).unwrap_or(0);
+            self.tab = TABS[if action == Action::PageUp { at.saturating_sub(1) } else { (at + 1).min(TABS.len() - 1) }];
             self.selected = 0;
             self.confirming = false;
             return None;
@@ -120,16 +124,19 @@ impl Dashboard {
                 self.selected = navigate(&rows, self.selected, action);
                 None
             }
-            Tab::Settings => {
-                let rows = Self::setting_rows(playing);
-                let setting = self.selected;
+            Tab::Settings | Tab::Controller => {
+                let shown = shown_settings(self.tab);
+                // The Settings tab also has a row for where Eden is.
+                let find_eden = usize::from(self.tab == Tab::Settings);
+                let rows = shown.len() + find_eden + usize::from(playing);
+                let row = self.selected.min(rows - 1);
                 match action {
-                    Action::Up => self.selected = (self.selected + rows - 1) % rows,
-                    Action::Down => self.selected = (self.selected + 1) % rows,
-                    Action::Left | Action::Right | Action::Accept if setting < SETTINGS.len() => {
-                        return Some(Choice::Change { setting, forward: action != Action::Left });
+                    Action::Up => self.selected = (row + rows - 1) % rows,
+                    Action::Down => self.selected = (row + 1) % rows,
+                    Action::Left | Action::Right | Action::Accept if row < shown.len() => {
+                        return Some(Choice::Change { setting: shown.start + row, forward: action != Action::Left });
                     }
-                    Action::Accept if setting == SETTINGS.len() => return Some(Choice::FindEden),
+                    Action::Accept if row < shown.len() + find_eden => return Some(Choice::FindEden),
                     Action::Accept => return self.confirmed(Choice::ApplyAndRestart, needs_confirm),
                     _ => {}
                 }
@@ -169,6 +176,14 @@ mod tests {
 
     #[test]
     fn shoulders_switch_tabs() {
+        let mut c = Dashboard::default();
+        for _ in 0..3 {
+            c.handle(Action::PageDown, false, 0, |_| false);
+        }
+        assert_eq!(c.tab, Tab::Controller);
+        assert_eq!(c.handle(Action::Right, false, 0, |_| false),
+            Some(Choice::Change { setting: CONTROLLER_FROM, forward: true }));
+
         let mut d = Dashboard::default();
         d.handle(Action::PageDown, false, 0, |_| false);
         assert_eq!(d.handle(Action::Right, false, 0, |_| false), Some(Choice::Change { setting: 0, forward: true }));

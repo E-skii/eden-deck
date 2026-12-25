@@ -23,6 +23,10 @@ Access without deleting anything; it stays in **All games**, where **Start** can
 - **Settings:** resolution, console mode, filter, anti-aliasing, V-Sync, GPU accuracy, async
   shaders, speed limit and volume. These apply the next time a game starts.
 
+- **Controller:** (L1 / R1 to switch tabs) player 1's controller type, A/B and X/Y swap, vibration,
+  vibration strength and motion controls. These also apply the next time a game starts. Button
+  mapping itself is done in Eden; the swap needs a controller already set up there.
+
 Quick Access sends Eden's **default** keyboard shortcuts, so rebinding them in Eden breaks those
 tiles. Settings are written to `~/.config/eden/qt-config.ini`; the original is kept beside it as
 `qt-config.ini.eden-deck.bak`. A game's own per-game settings in Eden take priority.
@@ -35,6 +39,12 @@ tiles. Settings are written to `~/.config/eden/qt-config.ini`; the original is k
 3. Make `eden-deck-x86_64.AppImage` executable.
 4. In Desktop Mode, use Steam > Add a Non-Steam Game, then run it from Gaming Mode.
    Choose a gamepad controller layout.
+
+## Working with Eden
+
+Before starting Eden, Eden Deck turns off Eden's "Are you sure you want to close?" question
+(`confirmStop`), since it would be hidden behind Eden Deck; Eden Deck asks for itself. A portable
+Eden (a `user` folder beside the AppImage) is detected.
 
 ## Finding games, updates and DLC
 
@@ -78,8 +88,8 @@ Pushing this folder to GitHub as its own repository builds the AppImage
 On a Steam Deck, `bash build.sh` gets the latest code, builds it in a Distrobox container and replaces
 `~/Applications/eden-deck-x86_64.AppImage`.
 
-**Update** on the home screen opens a sign-in screen for your GitHub username and token (paste with
-the buttons or Ctrl+V, or type; Steam + X opens the keyboard). **Update now** then runs the same
+**Update** on the home screen opens a sign-in screen for your GitHub username and token. Click or
+select a box and type (Steam + X opens the on-screen keyboard), or use **Paste** or Ctrl+V. **Update now** then runs the same
 script from `~/eden-deck` (or `source_dir` in `config.toml`) and logs to
 `~/.local/state/eden-deck/update.log`. Exit and reopen when it finishes.
 
@@ -97,3 +107,7 @@ Use a fine-grained token that can only read this repository.
 | Y | F2 | Settings |
 | A | Enter | Choose |
 | B | Esc | Back |
+
+**Mouse and touchscreen:** click anything to choose it. Right-click a game to manage it; right-click
+elsewhere to go back. The wheel moves along games and lists. While a game is running, Eden has the
+keyboard and mouse, so use Select + Start to open Quick Access.

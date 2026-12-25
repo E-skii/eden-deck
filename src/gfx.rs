@@ -116,6 +116,7 @@ pub enum Icon {
     VolumeDown,
     VolumeUp,
     Refresh,
+    Pad,
     Grid,
     Window,
     Folder,
@@ -161,6 +162,11 @@ impl Frame {
         let scale = (width as f32 / 1280.0).min(height as f32 / 800.0);
         let origin = ((width as f32 / scale - 1280.0) / 2.0, (height as f32 / scale - 800.0) / 2.0);
         Self { width, height, pixels: vec![0xff00_0000; width * height], scale, origin }
+    }
+
+    /// Scale and offset from Deck pixels to the window.
+    pub fn transform(&self) -> (f32, f32, f32) {
+        (self.scale, self.origin.0, self.origin.1)
     }
 
     /// Device pixel columns and rows covered by `area`, clipped to the window.
@@ -392,6 +398,15 @@ impl Frame {
                 }
             }
             Icon::Folder => path(self, &[(3.0, 19.0), (3.0, 5.0), (9.0, 5.0), (12.0, 8.0), (21.0, 8.0), (21.0, 19.0), (3.0, 19.0)]),
+            Icon::Pad => {
+                let (cx, cy) = c;
+                // A pill-shaped pad with a D-pad and two buttons.
+                self.ring(Rect::new(cx - size * 0.55, cy - size * 0.33, size * 1.1, size * 0.66), size * 0.3, 2.2, color);
+                self.line((cx - size * 0.35, cy), (cx - size * 0.13, cy), 2.2, color);
+                self.line((cx - size * 0.24, cy - size * 0.11), (cx - size * 0.24, cy + size * 0.11), 2.2, color);
+                self.circle((cx + size * 0.18, cy + size * 0.06), size * 0.07, color);
+                self.circle((cx + size * 0.34, cy - size * 0.08), size * 0.07, color);
+            }
             Icon::Up => {
                 path(self, &[(12.0, 20.0), (12.0, 5.0)]);
                 path(self, &[(5.0, 11.0), (12.0, 4.0), (19.0, 11.0)]);

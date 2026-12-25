@@ -8,6 +8,7 @@ mod home;
 mod hotkeys;
 mod input;
 mod library;
+mod mouse;
 mod nsp;
 mod picker;
 mod process;
@@ -18,7 +19,7 @@ mod ui;
 mod update;
 
 use config::{Config, Game};
-use dashboard::{Choice, Dashboard, Tab, Tile, RECENT};
+use dashboard::{Choice, Dashboard, Tab, Tile, RECENT, TABS};
 use gfx::{Frame, Icon};
 use home::{DockButton, Focus, Home, HomeChoice};
 use hotkeys::Hotkey;
@@ -28,6 +29,7 @@ use process::Eden;
 use sdl2::{clipboard::ClipboardUtil, event::Event, keyboard::{Keycode, Mod}, pixels::PixelFormatEnum, render::Canvas, video::Window, VideoSubsystem};
 use settings::SETTINGS;
 use signin::SignIn;
+use ui::Hit;
 use update::Update;
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::mpsc::Receiver, time::{Duration, Instant}};
 
@@ -139,8 +141,10 @@ impl App {
         if self.eden.is_some() || !path.is_file() {
             return;
         }
-        if let Err(error) = settings::register_folders(&path, &self.found.game_folders, &self.found.content_folders) {
-            self.message = Some(format!("Could not add your game folders to Eden: {error}"));
+        let done = settings::register_folders(&path, &self.found.game_folders, &self.found.content_folders)
+            .and_then(|()| settings::skip_close_question(&path));
+        if let Err(error) = done {
+            self.message = Some(format!("Could not update Eden's settings: {error}"));
         }
     }
 
@@ -411,6 +415,45 @@ impl App {
         }
     }
 
+    /// Highlights what the mouse is on. A changed highlight cancels a pending confirmation.
+    fn point(&mut self, hit: Hit) {
+        match (self.screen, hit) {
+            (Screen::Home, Hit::Card(i)) => {
+                if self.home.selected != i || self.home.focus != Focus::Games {
+                    self.confirm = None;
+                }
+                self.home.selected = i;
+                self.home.focus = Focus::Games;
+            }
+            (Screen::Home, Hit::Dock(i)) => {
+                if self.home.focus != Focus::Dock(i) {
+                    self.confirm = None;
+                }
+                self.home.focus = Focus::Dock(i);
+            }
+            (Screen::Home, Hit::Gear) => self.home.focus = Focus::Settings,
+            (Screen::Dashboard { .. }, Hit::Tile(i) | Hit::Row(i)) => {
+                if self.dashboard.selected != i {
+                    self.dashboard.confirming = false;
+                }
+                self.dashboard.selected = i;
+            }
+            (Screen::Setup, Hit::Button(i)) => self.setup_button = i,
+            (Screen::SignIn, Hit::Button(i)) => self.sign_in.selected = i,
+            (Screen::Manage, Hit::Button(i)) => {
+                if let Some((_, selected)) = &mut self.managing {
+                    *selected = i;
+                }
+            }
+            (Screen::Browse { .. }, Hit::Entry(i)) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.selected = i;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Typing and pasting on the sign-in screen, from a real or on-screen keyboard.
     fn keyboard(&mut self, event: &Event) {
         if self.screen != Screen::SignIn {
@@ -418,6 +461,8 @@ impl App {
         }
         match event {
             Event::TextInput { text, .. } => self.sign_in.type_text(text),
+            Event::KeyDown { keycode: Some(Keycode::Tab), .. } => self.sign_in.next(),
+            Event::KeyDown { keycode: Some(Keycode::Delete), .. } => self.sign_in.clear(),
             Event::KeyDown { keycode: Some(Keycode::Backspace), .. } => self.sign_in.backspace(),
             Event::KeyDown { keycode: Some(Keycode::V), keymod, .. } if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) => {
                 self.sign_in.paste(&self.clipboard.clipboard_text().unwrap_or_default());
@@ -512,6 +557,7 @@ impl App {
                 Tile::Resume => self.resume(),
                 Tile::Home => self.go_home(),
                 Tile::Settings => self.dashboard.open(Tab::Settings),
+                Tile::Controller => self.dashboard.open(Tab::Controller),
                 Tile::CloseGame => self.switch_to(None),
                 Tile::Restart => self.switch_to(Some(self.playing.clone())),
                 Tile::Live(key) => {
@@ -680,6 +726,7 @@ impl App {
                                     Tile::Resume => ("Resume", Icon::Play),
                                     Tile::Home => ("Home", Icon::Home),
                                     Tile::Settings => ("Settings", Icon::Gear),
+                                    Tile::Controller => ("Controller", Icon::Pad),
                                     Tile::CloseGame => ("Quit game", Icon::Close),
                                     Tile::Restart => ("Restart", Icon::Restart),
                                     Tile::Exit => ("Exit app", Icon::Power),
@@ -711,11 +758,10 @@ impl App {
                 let note = self.dashboard.confirming.then(|| "Press A again. Unsaved progress is lost.".to_string());
                 (ui::Panel::Quick { rows, selected }, note, vec![("A", "Select"), ("B", "Back")])
             }
-            Tab::Settings => {
-                let mut rows: Vec<ui::Row> = SETTINGS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| {
+            tab @ (Tab::Settings | Tab::Controller) => {
+                let mut rows: Vec<ui::Row> = dashboard::shown_settings(tab)
+                    .map(|i| {
+                        let s = &SETTINGS[i];
                         let known = !self.ini.is_empty();
                         ui::Row {
                             label: s.label.into(),
@@ -725,21 +771,24 @@ impl App {
                         }
                     })
                     .collect();
-                let eden = self.config.find_eden();
-                let name = eden.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-                rows.push(ui::Row {
-                    label: "Eden AppImage".into(),
-                    value: name.unwrap_or_else(|| "Not found".into()),
-                    position: None,
-                    changed: false,
-                });
+                if tab == Tab::Settings {
+                    let eden = self.config.find_eden();
+                    let name = eden.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+                    rows.push(ui::Row {
+                        label: "Eden AppImage".into(),
+                        value: name.unwrap_or_else(|| "Not found".into()),
+                        position: None,
+                        changed: false,
+                    });
+                }
                 let apply = playing.then(|| {
                     let label = if self.dashboard.confirming { "Press A again to restart" } else { "Apply and restart game" };
                     label.to_string()
                 });
                 let note = self.dashboard.confirming.then(|| "Unsaved progress is lost.".to_string());
                 let hint = if playing { "Applies at next launch" } else { "Saved automatically" };
-                let panel = ui::Panel::Settings { rows, apply, selected, warning: self.dashboard.confirming };
+                let tab = TABS.iter().position(|&t| t == tab).unwrap_or(1);
+                let panel = ui::Panel::Settings { tab, rows, apply, selected, warning: self.dashboard.confirming };
                 (panel, note, vec![("B", "Back"), ("< >", hint)])
             }
         };
@@ -766,10 +815,9 @@ impl App {
     }
 
     fn sign_in_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
-        let screen = ui::Screen::Dialog {
-            title: "Update Eden Deck".into(),
-            lines: self.sign_in.lines(),
-            buttons: signin::BUTTONS.map(String::from).to_vec(),
+        let screen = ui::Screen::SignIn {
+            user: self.sign_in.user.clone(),
+            token_length: self.sign_in.token.len(),
             selected: self.sign_in.selected,
         };
         (screen, None, vec![("A", "Select"), ("B", "Cancel")])
@@ -914,7 +962,7 @@ fn main() -> Result<(), String> {
                 _ => {}
             }
             app.keyboard(&event);
-            if let Some(action) = input.translate(&event) {
+            if let Some(action) = input.translate(&event).or_else(|| app.mouse(&event, &painter)) {
                 let had_window = app.needs_window();
                 if !app.handle(action) {
                     break 'running;

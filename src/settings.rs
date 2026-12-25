@@ -18,6 +18,12 @@ macro_rules! setting {
     };
 }
 
+/// Settings before this index are on the Settings tab; the rest are on the Controller tab.
+pub const CONTROLLER_FROM: usize = 9;
+
+/// Not one of Eden's keys: whether A/B and X/Y follow their positions on the pad.
+const FACE_BUTTONS: &str = "face_buttons";
+
 // Values follow the enums in Eden's `common/settings`.
 pub const SETTINGS: &[Setting] = &[
     setting!("Resolution", "Renderer", "resolution_setup", "3",
@@ -33,11 +39,32 @@ pub const SETTINGS: &[Setting] = &[
         [("50", "50%"), ("75", "75%"), ("100", "100%"), ("150", "150%"), ("200", "200%")]),
     setting!("Volume", "Audio", "volume", "100",
         [("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%"), ("125", "125%"), ("150", "150%")]),
+    // Controller tab, for player 1.
+    setting!("Controller type", "Controls", "player_0_type", "0",
+        [("0", "Pro Controller"), ("1", "Joy-Con pair"), ("2", "Left Joy-Con"), ("3", "Right Joy-Con"), ("4", "Handheld")]),
+    setting!("Face buttons", "Controls", FACE_BUTTONS, "unset", [("position", "By position"), ("swapped", "Swapped")]),
+    setting!("Vibration", "Controls", "player_0_vibration_enabled", "true", [("false", "Off"), ("true", "On")]),
+    setting!("Vibration strength", "Controls", "player_0_vibration_strength", "100",
+        [("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%"), ("125", "125%"), ("150", "150%")]),
+    setting!("Motion controls", "Controls", "motion_enabled", "true", [("false", "Off"), ("true", "On")]),
 ];
 
 impl Setting {
     /// The stored value in `ini`, falling back to Eden's default.
     pub fn read<'a>(&self, ini: &'a str) -> &'a str {
+        if self.key == FACE_BUTTONS {
+            return face_buttons(ini);
+        }
+        let value = self.stored(ini);
+        // Eden writes some switches as numbers.
+        match (self.default, value) {
+            ("true" | "false", "1") => "true",
+            ("true" | "false", "0") => "false",
+            _ => value,
+        }
+    }
+
+    fn stored<'a>(&self, ini: &'a str) -> &'a str {
         let mut in_section = false;
         let mut value = None;
         for line in ini.lines().map(str::trim) {
@@ -58,6 +85,9 @@ impl Setting {
 
     /// Shown text for a stored value, including values set in Eden that we do not offer.
     pub fn shown(&self, value: &str) -> String {
+        if value == "unset" {
+            return "Set up in Eden".into();
+        }
         self.choices.iter().find(|c| c.0 == value).map_or_else(|| format!("Custom ({value})"), |c| c.1.into())
     }
 
@@ -68,6 +98,10 @@ impl Setting {
 
     /// The choice one step left or right of `current`, stopping at the ends.
     pub fn step(&self, current: &str, forward: bool) -> &'static str {
+        // There are no buttons to swap until a controller is set up.
+        if current == "unset" {
+            return "unset";
+        }
         let last = self.choices.len() - 1;
         let index = match self.choices.iter().position(|c| c.0 == current) {
             Some(i) if forward => (i + 1).min(last),
@@ -79,6 +113,10 @@ impl Setting {
 
     /// Returns `ini` with this setting changed and every other line untouched.
     pub fn write(&self, ini: &str, value: &str) -> String {
+        if self.key == FACE_BUTTONS {
+            let current = face_buttons(ini);
+            return if current == value || current == "unset" { ini.to_string() } else { swap_face_buttons(ini) };
+        }
         let default_key = format!("{}\\default", self.key);
         let header = format!("[{}]", self.section);
         let added = [format!("{default_key}=false"), format!("{}={value}", self.key)];
@@ -108,9 +146,61 @@ impl Setting {
     }
 }
 
+/// Player 1's A binding says which way round the buttons are: the right-hand button of an
+/// SDL pad (1) matches the Switch's position, the bottom one (0) means swapped.
+fn face_buttons(ini: &str) -> &'static str {
+    let mut in_section = false;
+    for line in ini.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_section = line == "[Controls]";
+        } else if let (true, Some(binding)) = (in_section, line.strip_prefix("player_0_button_a=")) {
+            let mut parts = binding.trim_matches('"').split(',');
+            if !parts.clone().any(|p| p == "engine:sdl") {
+                break;
+            }
+            return match parts.find_map(|p| p.strip_prefix("button:")) {
+                Some("1") => "position",
+                Some("0") => "swapped",
+                _ => break,
+            };
+        }
+    }
+    "unset"
+}
+
+/// Trades player 1's A with B and X with Y, by renaming their lines.
+fn swap_face_buttons(ini: &str) -> String {
+    let mut in_section = false;
+    let lines: Vec<String> = ini
+        .lines()
+        .map(|line| {
+            if line.trim().starts_with('[') {
+                in_section = line.trim() == "[Controls]";
+            }
+            for (one, other) in [("a", "b"), ("x", "y")] {
+                for (from, to) in [(one, other), (other, one)] {
+                    let Some(rest) = line.strip_prefix(&format!("player_0_button_{from}")) else { continue };
+                    if in_section && (rest.starts_with('=') || rest.starts_with('\\')) {
+                        return format!("player_0_button_{to}{rest}");
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    lines.join("\n") + "\n"
+}
+
 /// Applies `changes` (setting index, value) to the file.
 pub fn save(path: &Path, changes: &[(usize, &str)]) -> io::Result<()> {
     edit(path, |ini| changes.iter().fold(ini.to_string(), |ini, &(i, value)| SETTINGS[i].write(&ini, value)))
+}
+
+/// Eden's "Are you sure you want to close?" would sit unseen behind Eden Deck, which asks
+/// for itself. Eden would then be force-killed, so its own question is turned off.
+pub fn skip_close_question(path: &Path) -> io::Result<()> {
+    const NEVER_ASK: Setting = setting!("", "UI", "confirmStop", "0", [("2", "Never")]);
+    edit(path, |ini| if NEVER_ASK.read(ini) == "2" { ini.to_string() } else { NEVER_ASK.write(ini, "2") })
 }
 
 /// Tells Eden about folders of games, and folders to load updates and DLC from.
@@ -233,6 +323,39 @@ mod tests {
         assert_eq!(add_folders(&changed, "gamedirs", &["/b".into()]), changed);
         let fresh = add_folders("", "gamedirs", &["/b".into()]);
         assert!(fresh.contains("\\1\\path=SDMC") && fresh.contains("\\4\\path=/b") && fresh.contains("size=4"));
+    }
+
+    #[test]
+    fn swaps_face_buttons_and_reads_numeric_switches() {
+        let pad = |n| format!("\"engine:sdl,port:0,guid:03,button:{n}\"");
+        let ini = format!(
+            "[Controls]\nplayer_0_button_a\\default=false\nplayer_0_button_a={}\nplayer_0_button_b={}\nplayer_0_vibration_enabled=1\n",
+            pad(1), pad(0),
+        );
+        let layout = find(FACE_BUTTONS);
+        assert_eq!(layout.read(&ini), "position");
+        let swapped = layout.write(&ini, "swapped");
+        assert_eq!(layout.read(&swapped), "swapped");
+        assert!(swapped.contains("player_0_button_b\\default=false\n"));
+        assert_eq!(layout.write(&swapped, "swapped"), swapped);
+        assert_eq!(layout.write(&swapped, "position"), ini);
+        assert_eq!(layout.read(""), "unset");
+        assert_eq!(layout.step("unset", true), "unset");
+        assert_eq!(find("player_0_vibration_enabled").read(&ini), "true");
+        assert_eq!(SETTINGS[CONTROLLER_FROM].key, "player_0_type");
+    }
+
+    #[test]
+    fn turns_off_the_close_question_once() {
+        let file = std::env::temp_dir().join(format!("eden-deck-ask-{}.ini", std::process::id()));
+        fs::write(&file, "[UI]\nconfirmStop\\default=true\nconfirmStop=0\ntheme=dark\n").unwrap();
+        skip_close_question(&file).unwrap();
+        let changed = fs::read_to_string(&file).unwrap();
+        assert_eq!(changed, "[UI]\nconfirmStop\\default=false\nconfirmStop=2\ntheme=dark\n");
+        skip_close_question(&file).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+        fs::remove_file(file.with_extension("ini.eden-deck.bak")).unwrap();
+        fs::remove_file(file).unwrap();
     }
 
     #[test]

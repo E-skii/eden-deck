@@ -58,7 +58,8 @@ pub struct Row {
 #[derive(PartialEq, Clone)]
 pub enum Panel {
     Quick { rows: Vec<Vec<Tile>>, selected: usize },
-    Settings { rows: Vec<Row>, apply: Option<String>, selected: usize, warning: bool },
+    /// The Settings or Controller tab.
+    Settings { tab: usize, rows: Vec<Row>, apply: Option<String>, selected: usize, warning: bool },
 }
 
 #[derive(PartialEq, Clone)]
@@ -68,6 +69,8 @@ pub enum Screen {
     /// The slide-in quick access and settings panel, over the current game's artwork.
     Panel { heading: String, subtitle: String, art: Option<PathBuf>, panel: Panel },
     Dialog { title: String, lines: Vec<String>, buttons: Vec<String>, selected: usize },
+    /// Two text boxes, each with a paste button, then Update and Cancel.
+    SignIn { user: String, token_length: usize, selected: usize },
     Browser { folder: String, entries: Vec<(Icon, String)>, selected: usize },
 }
 
@@ -79,6 +82,21 @@ pub struct View {
     pub screen: Screen,
     /// (button, what it does)
     pub hints: Vec<(&'static str, &'static str)>,
+}
+
+/// Something on screen that the mouse can point at.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit {
+    Card(usize),
+    Dock(usize),
+    Gear,
+    Tab(usize),
+    Tile(usize),
+    Row(usize),
+    /// The left or right arrow of the highlighted setting.
+    Arrow { forward: bool },
+    Button(usize),
+    Entry(usize),
 }
 
 #[derive(Default)]
@@ -181,17 +199,29 @@ pub struct Painter {
     art: Art,
     motion: Motion,
     /// Which kind of screen was drawn last, to restart animations on change.
+    /// What was drawn where, later entries on top.
+    hits: Vec<(Rect, Hit)>,
+    /// Scale and offset of the last frame, to map the mouse back to Deck pixels.
+    transform: (f32, f32, f32),
     last: u8,
 }
 
 impl Painter {
     pub fn new() -> Self {
-        Self { fonts: Fonts::new(), art: Art::default(), motion: Motion::default(), last: 0 }
+        Self { fonts: Fonts::new(), art: Art::default(), motion: Motion::default(), last: 0, hits: Vec::new(), transform: (1.0, 0.0, 0.0) }
     }
 
     /// Restarts animations, e.g. when the window reopens.
     pub fn reset(&mut self) {
         self.last = 0;
+    }
+
+    /// What is under this window position.
+    pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+        let (scale, left, top) = self.transform;
+        let (x, y) = (x as f32 / scale - left, y as f32 / scale - top);
+        let inside = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        self.hits.iter().rev().find(|(r, _)| inside(r)).map(|&(_, hit)| hit)
     }
 
     /// Draws the view and returns true while something is still moving.
@@ -202,12 +232,15 @@ impl Painter {
             Screen::Panel { .. } => 3,
             Screen::Dialog { .. } => 4,
             Screen::Browser { .. } => 5,
+            Screen::SignIn { .. } => 6,
         };
         if kind != self.last {
             self.motion = Motion::default();
             self.last = kind;
         }
         self.motion.moving = false;
+        self.hits.clear();
+        self.transform = f.transform();
         match &view.screen {
             Screen::Home { cards, selected, focus, dock, all_hidden } => {
                 self.home(f, cards, *selected, focus, dock, *all_hidden, dt)
@@ -218,6 +251,7 @@ impl Painter {
             Screen::Panel { heading, subtitle, art, panel } => self.panel(f, heading, subtitle, art.as_ref(), panel, dt),
             Screen::Dialog { title, lines, buttons, selected } => self.dialog(f, title, lines, buttons, *selected, dt),
             Screen::Browser { folder, entries, selected } => self.browser(f, folder, entries, *selected, dt),
+            Screen::SignIn { user, token_length, selected } => self.sign_in(f, user, *token_length, *selected, dt),
         }
         let in_panel = kind == 3;
         self.status(f, view, matches!(&view.screen, Screen::Home { focus: Focus::Settings, .. }
@@ -231,6 +265,7 @@ impl Painter {
         let mut right = 1224.0;
         if gear {
             let button = Rect::new(right - 52.0, 30.0, 52.0, 52.0);
+            self.hits.push((button, Hit::Gear));
             f.fill(button, 26.0, if settings_focused { ACCENT } else { CARD });
             f.ring(button, 26.0, 1.5, EDGE);
             if settings_focused {
@@ -331,6 +366,7 @@ impl Painter {
                 continue;
             }
             let r = Rect::new(x, 252.0, side, side);
+            self.hits.push((r, Hit::Card(i)));
             f.glow(r, 20.0, 26.0, Color(0, 0, 0, 130));
             self.art.cover(f, fonts, (&card.title, card.art.as_ref()), r, 20.0);
             if i < selected {
@@ -354,6 +390,7 @@ impl Painter {
             let c = (640.0 - width / 2.0 + spacing * (i as f32 + 0.5), 632.0);
             let focused = *focus == Focus::Dock(i);
             let circle = Rect::new(c.0 - 30.0, c.1 - 30.0, 60.0, 60.0);
+            self.hits.push((circle.grow(12.0), Hit::Dock(i)));
             if focused {
                 focus_ring(f, circle, 30.0);
                 f.gradient(circle, 30.0, ACCENT, Color::rgb(88, 70, 210));
@@ -384,6 +421,7 @@ impl Painter {
                 continue;
             }
             let r = Rect::new(x, y, side, side);
+            self.hits.push((r, Hit::Card(i)));
             self.art.cover(f, fonts, (&card.title, card.art.as_ref()), r, 16.0);
             let color = if i == selected { TEXT } else { MUTED };
             centered(f, fonts, &card.title, Rect::new(x, y, side, 0.0), y + side + 14.0, 16.0, Weight::Medium, color);
@@ -423,20 +461,23 @@ impl Painter {
         let width = 576.0;
 
         // Tab switcher
-        let quick = matches!(panel, Panel::Quick { .. });
+        let open = match panel {
+            Panel::Quick { .. } => 0,
+            Panel::Settings { tab, .. } => *tab,
+        };
         f.fill(Rect::new(left, 32.0, width, 52.0), 26.0, CARD);
-        for (i, name) in ["Quick access", "Settings"].iter().enumerate() {
-            let tab = Rect::new(left + 4.0 + i as f32 * width / 2.0, 36.0, width / 2.0 - 8.0, 44.0);
-            let active = (i == 0) == quick;
-            if active {
+        for (i, name) in ["Quick access", "Settings", "Controller"].iter().enumerate() {
+            let tab = Rect::new(left + 4.0 + i as f32 * width / 3.0, 36.0, width / 3.0 - 8.0, 44.0);
+            self.hits.push((tab, Hit::Tab(i)));
+            if i == open {
                 f.gradient(tab, 22.0, ACCENT, Color::rgb(94, 76, 222));
             }
-            centered(f, fonts, name, tab, 49.0, 18.0, Weight::Medium, if active { TEXT } else { MUTED });
-            // Shoulder button that switches to the other tab.
-            if !active {
-                let badge = Rect::new(if i == 0 { tab.x + 12.0 } else { tab.x + tab.w - 46.0 }, tab.y + 10.0, 34.0, 24.0);
+            centered(f, fonts, name, tab, 50.0, 16.0, Weight::Medium, if i == open { TEXT } else { MUTED });
+            // The shoulder button that leads to a neighbouring tab.
+            if i.abs_diff(open) == 1 {
+                let badge = Rect::new(if i < open { tab.x + 6.0 } else { tab.x + tab.w - 34.0 }, tab.y + 10.0, 28.0, 24.0);
                 f.ring(badge, 8.0, 1.5, MUTED);
-                centered(f, fonts, if i == 0 { "L1" } else { "R1" }, badge, badge.y + 5.0, 13.0, Weight::Bold, MUTED);
+                centered(f, fonts, if i < open { "L1" } else { "R1" }, badge, badge.y + 5.0, 12.0, Weight::Bold, MUTED);
             }
         }
 
@@ -458,6 +499,7 @@ impl Painter {
                     for (column, tile) in row.iter().enumerate() {
                         let r = Rect::new(left + column as f32 * (w + 10.0), y, w, height);
                         let active = index == *selected;
+                        self.hits.push((r, Hit::Tile(index)));
                         if tile.warning {
                             f.fill(r, 18.0, DANGER);
                         } else if active {
@@ -497,11 +539,12 @@ impl Painter {
                     focus_ring(f, Rect { x: r.x + offset, ..r }, 18.0);
                 }
             }
-            Panel::Settings { rows, apply, selected, warning } => {
+            Panel::Settings { rows, apply, selected, warning, .. } => {
                 let mut focused = None;
                 for (i, row) in rows.iter().enumerate() {
                     let r = Rect::new(left, 100.0 + i as f32 * 56.0, width, 50.0);
                     let active = i == *selected;
+                    self.hits.push((r, Hit::Row(i)));
                     f.fill(r, 16.0, if active { ACCENT.alpha(0.32) } else { CARD });
                     if row.changed {
                         f.circle((r.x + 14.0, r.y + 25.0), 4.0, ACCENT_2);
@@ -525,6 +568,9 @@ impl Painter {
                             if row.position.is_none() && way < 0.0 {
                                 continue;
                             }
+                            if row.position.is_some() {
+                                self.hits.push((Rect::new(x - 16.0, r.y, 32.0, r.h), Hit::Arrow { forward: way > 0.0 }));
+                            }
                             f.line((x - 4.0 * way, cy - 7.0), (x + 3.0 * way, cy), 2.5, TEXT);
                             f.line((x + 3.0 * way, cy), (x - 4.0 * way, cy + 7.0), 2.5, TEXT);
                         }
@@ -534,6 +580,7 @@ impl Painter {
                 if let Some(label) = apply {
                     let r = Rect::new(left, 672.0, width, 56.0);
                     let active = *selected == rows.len();
+                    self.hits.push((r, Hit::Row(rows.len())));
                     if active && *warning {
                         f.fill(r, 28.0, DANGER);
                     } else if active {
@@ -572,6 +619,7 @@ impl Painter {
         let mut focused = None;
         for (i, label) in buttons.iter().enumerate() {
             let r = Rect::new(280.0 + i as f32 * (width + 16.0), 508.0, width, 64.0);
+            self.hits.push((r, Hit::Button(i)));
             if i == selected {
                 f.gradient(r, 32.0, ACCENT, Color::rgb(88, 70, 210));
                 focused = Some(r);
@@ -587,6 +635,59 @@ impl Painter {
         }
     }
 
+    fn sign_in(&mut self, f: &mut Frame, user: &str, token_length: usize, selected: usize, dt: f32) {
+        self.art.backdrop(f, None, "Eden Deck");
+        let fonts = &mut self.fonts;
+        let card = Rect::new(240.0, 130.0, 800.0, 520.0);
+        f.glow(card, 32.0, 60.0, Color(0, 0, 0, 170));
+        f.fill(card, 32.0, PANEL.alpha(0.97));
+        f.ring(card, 32.0, 1.5, EDGE);
+        centered(f, fonts, "Update Eden Deck", card, 166.0, 34.0, Weight::Bold, TEXT);
+
+        let items = [
+            Rect::new(280.0, 256.0, 540.0, 60.0),
+            Rect::new(836.0, 256.0, 164.0, 60.0),
+            Rect::new(280.0, 366.0, 540.0, 60.0),
+            Rect::new(836.0, 366.0, 164.0, 60.0),
+            Rect::new(280.0, 460.0, 352.0, 64.0),
+            Rect::new(648.0, 460.0, 352.0, 64.0),
+        ];
+        f.text(fonts, "GitHub username", 284.0, 228.0, 16.0, Weight::Medium, MUTED, 400.0);
+        f.text(fonts, "GitHub token (key)", 284.0, 338.0, 16.0, Weight::Medium, MUTED, 400.0);
+        for (i, r) in items.into_iter().enumerate() {
+            self.hits.push((r, Hit::Button(i)));
+            let active = i == selected;
+            if i == 0 || i == 2 {
+                // A text box.
+                f.fill(r, 14.0, Color(6, 7, 12, 255));
+                f.ring(r, 14.0, if active { 2.5 } else { 1.0 }, if active { ACCENT_2 } else { EDGE });
+                let text = if i == 0 { user.to_string() } else { "•".repeat(token_length.min(36)) };
+                let width = Frame::measure(fonts, &text, 21.0, Weight::Medium).min(r.w - 44.0);
+                f.text(fonts, &text, r.x + 18.0, r.y + 18.0, 21.0, Weight::Medium, TEXT, r.w - 44.0);
+                if active {
+                    f.fill(Rect::new(r.x + 20.0 + width, r.y + 16.0, 2.0, 28.0), 1.0, ACCENT_2);
+                } else if text.is_empty() {
+                    f.text(fonts, "Click or select, then type", r.x + 18.0, r.y + 19.0, 19.0, Weight::Regular, MUTED, r.w);
+                }
+                continue;
+            }
+            if active {
+                f.gradient(r, 30.0, ACCENT, Color::rgb(88, 70, 210));
+            } else {
+                f.fill(r, 30.0, CARD);
+                f.ring(r, 30.0, 1.0, EDGE);
+            }
+            let label = ["", "Paste", "", "Paste", "Update now", "Cancel"][i];
+            centered(f, fonts, label, r, r.y + r.h / 2.0 - 10.0, 19.0, Weight::Medium, TEXT);
+        }
+        centered(f, fonts, "Type on a keyboard. With a controller, Steam + X opens one.", card, 558.0, 18.0, Weight::Regular, MUTED);
+        centered(f, fonts, "The token is saved on this Deck without encryption.", card, 592.0, 18.0, Weight::Regular, MUTED);
+        if let Some(&target) = items.get(selected).filter(|_| selected != 0 && selected != 2) {
+            let r = self.motion.ring(target, dt);
+            focus_ring(f, r, 30.0);
+        }
+    }
+
     fn browser(&mut self, f: &mut Frame, folder: &str, entries: &[(Icon, String)], selected: usize, dt: f32) {
         self.art.backdrop(f, None, "Eden Deck");
         let fonts = &mut self.fonts;
@@ -597,6 +698,7 @@ impl Painter {
         let mut focused = None;
         for (line, (i, (icon, name))) in entries.iter().enumerate().skip(first).take(VISIBLE).enumerate() {
             let r = Rect::new(56.0, 128.0 + line as f32 * 62.0, 1168.0, 54.0);
+            self.hits.push((r, Hit::Entry(i)));
             if i == selected {
                 f.fill(r, 16.0, ACCENT.alpha(0.4));
                 focused = Some(r);

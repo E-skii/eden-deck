@@ -58,6 +58,11 @@ impl Config {
 
     pub fn eden_config_path(&self) -> PathBuf {
         self.eden_config.as_deref().map(expand).unwrap_or_else(|| {
+            // Eden is "portable" when a `user` folder sits where it runs, which is next to it.
+            let portable = self.find_eden().and_then(|eden| Some(eden.parent()?.join("user")));
+            if let Some(user) = portable.filter(|user| user.is_dir()) {
+                return user.join("config/qt-config.ini");
+            }
             env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home().join(".config"))

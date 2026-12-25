@@ -10,6 +10,22 @@ use std::{
 
 const CLOSE_GRACE: Duration = Duration::from_secs(8);
 
+/// Processes in `group` that are the `eden` program.
+fn find_eden_processes(group: libc::pid_t) -> Vec<libc::pid_t> {
+    let named_eden = |pid: libc::pid_t| {
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        // The program may be started through a loader, so look at the first few words.
+        line.split(|&b| b == 0).take(4).any(|word| word.rsplit(|&b| b == b'/').next() == Some(b"eden"))
+    };
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        // SAFETY: plain syscall; returns -1 for a process that has gone.
+        .filter(|&pid| unsafe { libc::getpgid(pid) } == group && named_eden(pid))
+        .collect()
+}
+
 pub struct Eden {
     child: Child,
     kill_at: Option<Instant>,
@@ -22,6 +38,15 @@ impl Eden {
         command.arg("-f");
         if let Some(game) = game {
             command.arg("-g").arg(game);
+        }
+        // Eden looks for a portable `user` folder where it is started, so start it at home
+        // beside itself, wherever Steam started us.
+        if let Some(folder) = eden.parent().filter(|f| f.is_dir()) {
+            command.current_dir(folder);
+        }
+        // These describe our own AppImage and would mislead Eden's.
+        for name in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+            command.env_remove(name);
         }
         let child = command.process_group(0).spawn()?;
         Ok(Self { child, kill_at: None, closing: false })
@@ -40,12 +65,21 @@ impl Eden {
         self.signal_group(libc::SIGCONT);
     }
 
-    /// Ask Eden to close. Only the main process is signalled at first, because an AppImage
-    /// keeps a helper in the same group that Eden needs while it shuts down.
+    /// Ask Eden to close. Only Eden itself is signalled at first, because an AppImage keeps
+    /// helpers in the same group that Eden needs while it shuts down.
     pub fn close(&mut self) {
         self.resume();
-        // SAFETY: the child has not been reaped yet, so its pid cannot have been reused.
-        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        // Some AppImages run Eden as a child that never hears a signal sent to their launcher.
+        // Never signal both: a second SIGTERM makes Eden quit without saving.
+        let group = self.child.id() as libc::pid_t;
+        let mut targets = find_eden_processes(group);
+        if targets.is_empty() {
+            targets.push(group);
+        }
+        for pid in targets {
+            // SAFETY: plain syscall on a process in the group we started.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
         self.kill_at = Some(Instant::now() + CLOSE_GRACE);
         self.closing = true;
     }
@@ -72,5 +106,42 @@ impl Eden {
         while self.poll().is_none() {
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn closing_reaches_an_eden_behind_a_launcher() {
+        let dir = std::env::temp_dir().join(format!("eden-deck-process-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // A shell that waits, like an AppImage runtime, on a child called `eden`.
+        let _ = symlink("/bin/sh", dir.join("sh-link"));
+        let _ = fs::remove_file(dir.join("eden"));
+        symlink(std::process::Command::new("sh").args(["-c", "command -v sleep"]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap(), dir.join("eden")).unwrap();
+        let script = format!("\"{}\" 30 & wait", dir.join("eden").display());
+        let child = Command::new(dir.join("sh-link")).args(["-c", &script]).process_group(0).spawn().unwrap();
+        let group = child.id() as libc::pid_t;
+        let start = Instant::now();
+        let found = loop {
+            let found = find_eden_processes(group);
+            if !found.is_empty() || start.elapsed() > Duration::from_secs(5) {
+                break found;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(found.len(), 1);
+        assert_ne!(found[0], group);
+        let mut eden = Eden { child, kill_at: None, closing: false };
+        eden.close();
+        while eden.poll().is_none() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "closed without being force-killed");
+        fs::remove_dir_all(dir).unwrap();
     }
 }
