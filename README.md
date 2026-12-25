@@ -44,14 +44,29 @@ Quick Access sends Eden's **default** keyboard shortcuts, so rebinding them in E
 tiles. Settings are written to `~/.config/eden/qt-config.ini`; the original is kept beside it as
 `qt-config.ini.eden-deck.bak`. A game's own per-game settings in Eden take priority.
 
-## Set up on the Deck
+## Install on Steam Deck
 
-1. Set up Eden on its own first (keys, firmware, controller) and check a game runs.
-2. Put the Eden AppImage in `~/Applications` and games in `~/Emulation/roms/switch`
-   (the EmuDeck layout; SD cards with the same folders are found too).
-3. Make `eden-deck-x86_64.AppImage` executable.
-4. In Desktop Mode, use Steam > Add a Non-Steam Game, then run it from Gaming Mode.
-   Choose a gamepad controller layout.
+1. Switch to Desktop Mode and open Konsole.
+2. Clone the public repository and run the installer:
+
+   ```sh
+   git clone https://github.com/E-skii/eden-deck.git ~/eden-deck
+   cd ~/eden-deck
+   bash build.sh
+   ```
+
+   The script sets up a Distrobox build environment and installs the finished app at
+   `~/Applications/eden-deck-x86_64.AppImage`.
+3. Install and configure Eden separately. Put its AppImage in `~/Applications`, open Eden once,
+   and confirm your setup works.
+4. Add games to `~/Emulation/roms/switch` (the EmuDeck layout; matching SD card folders are detected).
+5. In Desktop Mode, add `~/Applications/eden-deck-x86_64.AppImage` to Steam as a non-Steam game.
+   Choose a gamepad controller layout, then launch it in Gaming Mode.
+6. Eden Deck will ask you to locate Eden if it cannot find it. Choose a game and press **A**.
+
+To update later, use **Update** on the home screen. It fetches public `main` without asking for a
+GitHub username or token, then builds a replacement AppImage. Exit and reopen Eden Deck when it
+reports that the update finished.
 
 ## Working with Eden
 
@@ -89,25 +104,16 @@ eden_config = "~/.config/eden/qt-config.ini"
 
 ## Build
 
-Needs Rust, pkg-config and the SDL2 development package.
-
 ```sh
 cargo run --release
 ```
 
-Pushing this folder to GitHub as its own repository builds the AppImage
-(Actions > latest run > `eden-deck-appimage`).
-
-On a Steam Deck, `bash build.sh` gets the latest code, builds it in a Distrobox container and replaces
+On a Steam Deck, `bash build.sh` builds the AppImage in a Distrobox container and replaces
 `~/Applications/eden-deck-x86_64.AppImage`.
 
-**Update** on the home screen opens a sign-in screen for your GitHub username and token. Click or
-select a box and type (Steam + X opens the on-screen keyboard), or use **Paste** or Ctrl+V. **Update now** then runs the same
-script from `~/eden-deck` (or `source_dir` in `config.toml`) and logs to
-`~/.local/state/eden-deck/update.log`. Exit and reopen when it finishes.
-
-The sign-in is kept in `~/.config/eden-deck/github`, readable only by your user but not encrypted.
-Use a fine-grained token that can only read this repository.
+**Update** on the home screen fetches the public `main` branch and runs the build script from
+`~/eden-deck` (or `source_dir` in `config.toml`). It does not ask for or use a GitHub username or
+token. The log is at `~/.local/state/eden-deck/update.log`; exit and reopen when it finishes.
 
 ## Controls
 

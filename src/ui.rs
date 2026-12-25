@@ -71,8 +71,6 @@ pub enum Screen {
     /// The slide-in quick access and settings panel, over the current game's artwork.
     Panel { heading: String, subtitle: String, art: Option<PathBuf>, panel: Panel },
     Dialog { title: String, lines: Vec<String>, buttons: Vec<String>, selected: usize },
-    /// Two text boxes, each with a paste button, then Update and Cancel.
-    SignIn { user: String, token_length: usize, selected: usize },
     Browser { folder: String, entries: Vec<(Icon, String)>, selected: usize },
 }
 
@@ -237,7 +235,6 @@ impl Painter {
             Screen::Panel { .. } => 3,
             Screen::Dialog { .. } => 4,
             Screen::Browser { .. } => 5,
-            Screen::SignIn { .. } => 6,
         };
         if kind != self.last {
             self.motion = Motion::default();
@@ -256,7 +253,6 @@ impl Painter {
             Screen::Panel { heading, subtitle, art, panel } => self.panel(f, heading, subtitle, art.as_ref(), panel, dt),
             Screen::Dialog { title, lines, buttons, selected } => self.dialog(f, title, lines, buttons, *selected, dt),
             Screen::Browser { folder, entries, selected } => self.browser(f, folder, entries, *selected, dt),
-            Screen::SignIn { user, token_length, selected } => self.sign_in(f, user, *token_length, *selected, dt),
         }
         let in_panel = kind == 3;
         self.status(f, view, matches!(&view.screen, Screen::Home { focus: Focus::Settings, .. }
@@ -634,59 +630,6 @@ impl Painter {
         if let Some(target) = focused {
             let r = self.motion.ring(target, dt);
             focus_ring(f, r, 32.0);
-        }
-    }
-
-    fn sign_in(&mut self, f: &mut Frame, user: &str, token_length: usize, selected: usize, dt: f32) {
-        self.art.backdrop(f, None, "Eden Deck");
-        let fonts = &mut self.fonts;
-        let card = Rect::new(240.0, 130.0, 800.0, 520.0);
-        f.glow(card, 32.0, 60.0, Color(0, 0, 0, 170));
-        f.fill(card, 32.0, PANEL.alpha(0.97));
-        f.ring(card, 32.0, 1.5, EDGE);
-        centered(f, fonts, "Update Eden Deck", card, 166.0, 34.0, Weight::Bold, TEXT);
-
-        let items = [
-            Rect::new(280.0, 256.0, 540.0, 60.0),
-            Rect::new(836.0, 256.0, 164.0, 60.0),
-            Rect::new(280.0, 366.0, 540.0, 60.0),
-            Rect::new(836.0, 366.0, 164.0, 60.0),
-            Rect::new(280.0, 460.0, 352.0, 64.0),
-            Rect::new(648.0, 460.0, 352.0, 64.0),
-        ];
-        f.text(fonts, "GitHub username", 284.0, 228.0, 16.0, Weight::Medium, MUTED, 400.0);
-        f.text(fonts, "GitHub token (key)", 284.0, 338.0, 16.0, Weight::Medium, MUTED, 400.0);
-        for (i, r) in items.into_iter().enumerate() {
-            self.hits.push((r, Hit::Button(i)));
-            let active = i == selected;
-            if i == 0 || i == 2 {
-                // A text box.
-                f.fill(r, 14.0, Color(6, 7, 12, 255));
-                f.ring(r, 14.0, if active { 2.5 } else { 1.0 }, if active { ACCENT_2 } else { EDGE });
-                let text = if i == 0 { user.to_string() } else { "•".repeat(token_length.min(36)) };
-                let width = Frame::measure(fonts, &text, 21.0, Weight::Medium).min(r.w - 44.0);
-                f.text(fonts, &text, r.x + 18.0, r.y + 18.0, 21.0, Weight::Medium, TEXT, r.w - 44.0);
-                if active {
-                    f.fill(Rect::new(r.x + 20.0 + width, r.y + 16.0, 2.0, 28.0), 1.0, ACCENT_2);
-                } else if text.is_empty() {
-                    f.text(fonts, "Click or select, then type", r.x + 18.0, r.y + 19.0, 19.0, Weight::Regular, MUTED, r.w);
-                }
-                continue;
-            }
-            if active {
-                f.gradient(r, 30.0, ACCENT, Color::rgb(88, 70, 210));
-            } else {
-                f.fill(r, 30.0, CARD);
-                f.ring(r, 30.0, 1.0, EDGE);
-            }
-            let label = ["", "Paste", "", "Paste", "Update now", "Cancel"][i];
-            centered(f, fonts, label, r, r.y + r.h / 2.0 - 10.0, 19.0, Weight::Medium, TEXT);
-        }
-        centered(f, fonts, "Type on a keyboard. With a controller, Steam + X opens one.", card, 558.0, 18.0, Weight::Regular, MUTED);
-        centered(f, fonts, "The token is saved on this Deck without encryption.", card, 592.0, 18.0, Weight::Regular, MUTED);
-        if let Some(&target) = items.get(selected).filter(|_| selected != 0 && selected != 2) {
-            let r = self.motion.ring(target, dt);
-            focus_ring(f, r, 30.0);
         }
     }
 

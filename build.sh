@@ -12,7 +12,7 @@ if [[ -z ${EDEN_DECK_BOX:-} && -z ${EDEN_DECK_UPDATED:-} && -d .git ]]; then
         [[ -z ${EDEN_DECK_BUTTON:-} ]] || exit 3
         echo "Could not get updates. Building the code you already have." >&2
     fi
-    # The sign-in is only for downloading; keep it away from the build.
+    # Do not pass legacy updater credentials or overrides into the build.
     unset EDEN_DECK_USER EDEN_DECK_TOKEN ${!GIT_CONFIG_@}
     EDEN_DECK_UPDATED=1 exec bash "$PWD/build.sh"
 fi

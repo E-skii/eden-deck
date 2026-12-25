@@ -1,6 +1,6 @@
 //! Mouse (and touchscreen) control: pointing highlights, clicking presses A.
 
-use crate::{input::Action, signin, ui::{Hit, Painter}, App, Screen};
+use crate::{input::Action, ui::{Hit, Painter}, App, Screen};
 use sdl2::{event::Event, mouse::MouseButton};
 
 impl App {
@@ -12,8 +12,6 @@ impl App {
                 // a pointer that only hovers. They are highlighted when clicked instead.
                 match painter.hit(x, y)? {
                     Hit::Card(_) | Hit::Entry(_) => {}
-                    // A passing pointer must not take typing away from a text box.
-                    _ if self.screen == Screen::SignIn => {}
                     hit => self.point(hit),
                 }
                 None
@@ -21,10 +19,6 @@ impl App {
             Event::MouseButtonUp { mouse_btn: MouseButton::Left, x, y, .. } => {
                 let hit = painter.hit(x, y)?;
                 self.point(hit);
-                // Clicking a text box only puts the cursor there; Enter is what moves on.
-                if self.screen == Screen::SignIn && matches!(hit, Hit::Button(signin::USER | signin::TOKEN)) {
-                    return None;
-                }
                 Some(match hit {
                     Hit::Back => Action::Cancel,
                     Hit::Arrow { forward: true } => Action::Right,

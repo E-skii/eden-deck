@@ -15,7 +15,6 @@ mod nsp;
 mod picker;
 mod process;
 mod settings;
-mod signin;
 mod status;
 mod ui;
 mod update;
@@ -29,9 +28,8 @@ use hotkeys::Hotkey;
 use input::{Action, Input};
 use picker::{Kind, Picked, Picker};
 use process::Eden;
-use sdl2::{clipboard::ClipboardUtil, controller::GameController, event::Event, keyboard::{Keycode, Mod}, pixels::PixelFormatEnum, render::Canvas, video::Window, VideoSubsystem};
+use sdl2::{controller::GameController, event::Event, pixels::PixelFormatEnum, render::Canvas, video::Window, VideoSubsystem};
 use settings::SETTINGS;
-use signin::SignIn;
 use ui::Hit;
 use update::Update;
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::mpsc::Receiver, time::{Duration, Instant}};
@@ -55,8 +53,6 @@ enum Screen {
     Setup,
     /// The menu for one game.
     Manage,
-    /// GitHub username and token, before updating.
-    SignIn,
     /// The file browser, and the dashboard to return to (`None` means setup).
     Browse { dashboard_from_home: Option<bool> },
 }
@@ -73,14 +69,12 @@ struct App {
     art: Receiver<art::Update>,
     /// A running `build.sh`.
     update: Option<Update>,
-    sign_in: SignIn,
     /// The controller last used, and how to set Eden up for it.
     pad: Option<Pad>,
     setup: Setup,
     frame_gen: framegen::Status,
     /// A running lsfg-vk download.
     installing: Option<Receiver<Result<(), &'static str>>>,
-    clipboard: ClipboardUtil,
     recent: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
     /// The game whose menu is open, and the highlighted button.
@@ -106,7 +100,7 @@ struct App {
 }
 
 impl App {
-    fn new(clipboard: ClipboardUtil) -> Self {
+    fn new() -> Self {
         let (config, message) = match Config::load() {
             Ok(config) => (config, None),
             Err(error) => (Config::default(), Some(error)),
@@ -120,12 +114,10 @@ impl App {
             games,
             found,
             update: None,
-            sign_in: SignIn::default(),
             pad: None,
             setup: Setup::load(),
             frame_gen: framegen::Status::default(),
             installing: None,
-            clipboard,
             recent: config::load_recent(),
             hidden: config::load_hidden(),
             managing: None,
@@ -285,10 +277,9 @@ impl App {
     /// Returns false when the launcher should exit.
     fn handle(&mut self, action: Action) -> bool {
         match (self.screen, action) {
-            (Screen::Setup | Screen::SignIn, Action::Menu) => {}
+            (Screen::Setup, Action::Menu) => {}
             (Screen::Manage, Action::Menu) => self.go_home(),
             (Screen::Manage, _) => self.handle_manage(action),
-            (Screen::SignIn, _) => self.handle_sign_in(action),
             (Screen::Setup, _) => self.handle_setup(action),
             (Screen::Browse { dashboard_from_home }, Action::Menu) => self.close_browser(dashboard_from_home),
             (Screen::Browse { dashboard_from_home }, _) => self.handle_browser(action, dashboard_from_home),
@@ -394,10 +385,7 @@ impl App {
                 DockButton::OpenEden => self.launch(None),
                 DockButton::Rescan => self.rescan(),
                 DockButton::Update if self.update.is_none() => {
-                    self.sign_in = SignIn::load();
-                    self.screen = Screen::SignIn;
-                    self.message = None;
-                    self.confirm = None;
+                    self.start_update();
                 }
                 DockButton::Update => {}
                 DockButton::Exit => {
@@ -415,22 +403,6 @@ impl App {
             None => {}
         }
         true
-    }
-
-    fn handle_sign_in(&mut self, action: Action) {
-        let clipboard = || self.clipboard.clipboard_text().unwrap_or_default();
-        match self.sign_in.handle(action, clipboard) {
-            Ok(Some(signin::Choice::Update)) => {
-                self.go_home();
-                self.start_update();
-            }
-            Ok(Some(signin::Choice::Cancel)) => {
-                self.go_home();
-                self.message = None;
-            }
-            Ok(None) => self.message = None,
-            Err(error) => self.message = Some(error.into()),
-        }
     }
 
     /// Highlights what the mouse is on. A changed highlight cancels a pending confirmation.
@@ -457,7 +429,6 @@ impl App {
                 self.dashboard.selected = i;
             }
             (Screen::Setup, Hit::Button(i)) => self.setup_button = i,
-            (Screen::SignIn, Hit::Button(i)) => self.sign_in.selected = i,
             (Screen::Manage, Hit::Button(i)) => {
                 if let Some((_, selected)) = &mut self.managing {
                     *selected = i;
@@ -472,29 +443,8 @@ impl App {
         }
     }
 
-    /// Typing and pasting on the sign-in screen, from a real or on-screen keyboard.
-    fn keyboard(&mut self, event: &Event) {
-        if self.screen != Screen::SignIn {
-            return;
-        }
-        match event {
-            Event::TextInput { text, .. } => self.sign_in.type_text(text),
-            Event::KeyDown { keycode: Some(Keycode::Tab), .. } => self.sign_in.next(),
-            Event::KeyDown { keycode: Some(Keycode::Delete), .. } => self.sign_in.clear(),
-            Event::KeyDown { keycode: Some(Keycode::Backspace), .. } => self.sign_in.backspace(),
-            Event::KeyDown { keycode: Some(Keycode::V), keymod, .. } if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) => {
-                self.sign_in.paste(&self.clipboard.clipboard_text().unwrap_or_default());
-            }
-            _ => {}
-        }
-    }
-
     fn start_update(&mut self) {
-        if let Err(error) = self.sign_in.save() {
-            self.message = Some(format!("Could not save your sign-in: {error}"));
-            return;
-        }
-        match Update::start(&self.config.source_dir(), &update::log_path(), &self.sign_in) {
+        match Update::start(&self.config.source_dir(), &update::log_path()) {
             Ok(update) => {
                 self.update = Some(update);
                 self.message = None;
@@ -930,15 +880,6 @@ impl App {
         (screen, None, vec![("A", "Select"), ("B", "Not now")])
     }
 
-    fn sign_in_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
-        let screen = ui::Screen::SignIn {
-            user: self.sign_in.user.clone(),
-            token_length: self.sign_in.token.len(),
-            selected: self.sign_in.selected,
-        };
-        (screen, None, vec![("A", "Select"), ("B", "Cancel")])
-    }
-
     fn manage_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
         let Some((path, selected)) = &self.managing else { return self.home_view() };
         let title = self.games.iter().find(|g| &g.path == path).map_or_else(String::new, |g| g.title.clone());
@@ -984,7 +925,6 @@ impl App {
     fn view(&self) -> ui::View {
         let (screen, note, hints) = match self.screen {
             Screen::Setup => self.setup_view(),
-            Screen::SignIn => self.sign_in_view(),
             Screen::Manage => self.manage_view(),
             Screen::Browse { .. } => self.browser_view(),
             Screen::Dashboard { .. } => self.panel_view(),
@@ -1047,7 +987,7 @@ fn main() -> Result<(), String> {
     let mut pads: Vec<GameController> = Vec::new();
     let mut active = None;
     let mut input = Input::default();
-    let mut app = App::new(video.clipboard());
+    let mut app = App::new();
     let mut canvas: Option<Canvas<Window>> = None;
     let mut drawn: Option<ui::View> = None;
     let mut animating = false;
@@ -1103,7 +1043,6 @@ fn main() -> Result<(), String> {
                 }
                 _ => {}
             }
-            app.keyboard(&event);
             if let Some(action) = input.translate(&event).or_else(|| app.mouse(&event, &painter)) {
                 let had_window = app.needs_window();
                 if !app.handle(action) {
