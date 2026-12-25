@@ -22,11 +22,13 @@ curl -fL -o linuxdeploy.AppImage \
     https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
 chmod +x linuxdeploy.AppImage
 rm -rf AppDir
+# appimagetool rejects a desktop file that only its owner can execute.
+chmod 755 packaging/eden-deck.desktop
 APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT=eden-deck-x86_64.AppImage ./linuxdeploy.AppImage \
     --appdir AppDir \
     --executable target/release/eden-deck \
     --desktop-file packaging/eden-deck.desktop \
-    --icon-file packaging/eden-deck.svg \
+    --icon-file packaging/eden-deck.png \
     --output appimage
 
 mkdir -p "$HOME/Applications"
