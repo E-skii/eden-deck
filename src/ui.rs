@@ -63,7 +63,7 @@ pub enum Panel {
 
 #[derive(PartialEq, Clone)]
 pub enum Screen {
-    Home { cards: Vec<Card>, selected: usize, focus: Focus, dock: Vec<(Icon, String)> },
+    Home { cards: Vec<Card>, selected: usize, focus: Focus, dock: Vec<(Icon, String)>, all_hidden: bool },
     Library { cards: Vec<Card>, selected: usize, settings_focused: bool },
     /// The slide-in quick access and settings panel, over the current game's artwork.
     Panel { heading: String, subtitle: String, art: Option<PathBuf>, panel: Panel },
@@ -209,7 +209,9 @@ impl Painter {
         }
         self.motion.moving = false;
         match &view.screen {
-            Screen::Home { cards, selected, focus, dock } => self.home(f, cards, *selected, focus, dock, dt),
+            Screen::Home { cards, selected, focus, dock, all_hidden } => {
+                self.home(f, cards, *selected, focus, dock, *all_hidden, dt)
+            }
             Screen::Library { cards, selected, settings_focused } => {
                 self.library(f, cards, *selected, *settings_focused, dt)
             }
@@ -286,7 +288,8 @@ impl Painter {
         }
     }
 
-    fn home(&mut self, f: &mut Frame, cards: &[Card], selected: usize, focus: &Focus, dock: &[(Icon, String)], dt: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn home(&mut self, f: &mut Frame, cards: &[Card], selected: usize, focus: &Focus, dock: &[(Icon, String)], all_hidden: bool, dt: f32) {
         let current = cards.get(selected);
         self.art.backdrop(f, current.and_then(|c| c.art.as_ref()), current.map_or("", |c| &c.title));
         let fonts = &mut self.fonts;
@@ -302,8 +305,13 @@ impl Painter {
             f.circle((79.0, 211.0), 5.0, ACCENT_2);
             f.text(fonts, note, 94.0, 202.0, 18.0, Weight::Medium, MUTED, 700.0);
         } else {
-            f.text(fonts, "No games yet", 72.0, 250.0, 46.0, Weight::Bold, TEXT, 1100.0);
-            f.text(fonts, "Add games to ~/Emulation/roms/switch, then choose Rescan.", 72.0, 320.0, 20.0, Weight::Regular, MUTED, 1100.0);
+            let (title, help) = if all_hidden {
+                ("All games are hidden", "Open All games and press Start on one to show it.")
+            } else {
+                ("No games yet", "Add games to ~/Emulation/roms/switch, then choose Rescan.")
+            };
+            f.text(fonts, title, 72.0, 250.0, 46.0, Weight::Bold, TEXT, 1100.0);
+            f.text(fonts, help, 72.0, 320.0, 20.0, Weight::Regular, MUTED, 1100.0);
         }
 
         // The selected tile is large; the row slides so it stays near the left.

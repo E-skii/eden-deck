@@ -15,6 +15,9 @@ official eShop icon, downloaded automatically. Downloads are matched by title ID
 exact game name, using the community [titledb](https://github.com/blawar/titledb) list (about 26 MB
 the first time). Matching happens on the Deck. Games without art show their initial.
 
+Press **Start** on a game to manage it. **Hide from home** takes it off the home screen and Quick
+Access without deleting anything; it stays in **All games**, where **Start** can show it again.
+
 - **Quick Access:** resume, quit, restart, screenshot, dock/undock, scaling filter, GPU mode,
   speed limit, mute, volume, and recently played games.
 - **Settings:** resolution, console mode, filter, anti-aliasing, V-Sync, GPU accuracy, async
@@ -90,6 +93,7 @@ Use a fine-grained token that can only read this repository.
 | Select + Start | F1 | Open / close dashboard |
 | D-pad, left stick | Arrows | Move, change a setting |
 | L1 / R1 | Page Up / Down | Switch tab; jump along games |
+| Start | F3 | Manage the highlighted game |
 | Y | F2 | Settings |
 | A | Enter | Choose |
 | B | Esc | Back |

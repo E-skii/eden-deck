@@ -118,9 +118,30 @@ fn recent_path() -> PathBuf {
     home().join(".local/state/eden-deck/recent")
 }
 
+fn hidden_path() -> PathBuf {
+    home().join(".local/state/eden-deck/hidden")
+}
+
 /// Most recently played first.
 pub fn load_recent() -> Vec<PathBuf> {
-    fs::read_to_string(recent_path()).map(|t| t.lines().map(PathBuf::from).collect()).unwrap_or_default()
+    load_list(&recent_path())
+}
+
+/// Games left off the home screen.
+pub fn load_hidden() -> Vec<PathBuf> {
+    load_list(&hidden_path())
+}
+
+fn load_list(file: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(file).map(|t| t.lines().map(PathBuf::from).collect()).unwrap_or_default()
+}
+
+fn save_list(file: &Path, paths: &[PathBuf]) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let text: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
+    fs::write(file, text.join("\n"))
 }
 
 /// Losing this list is harmless, so write errors are ignored.
@@ -128,12 +149,16 @@ pub fn remember(recent: &mut Vec<PathBuf>, game: &Path) {
     recent.retain(|p| p != game);
     recent.insert(0, game.to_path_buf());
     recent.truncate(4);
-    let path = recent_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
+    let _ = save_list(&recent_path(), recent);
+}
+
+/// Hides the game, or shows it again if it was hidden.
+pub fn toggle_hidden(hidden: &mut Vec<PathBuf>, game: &Path) -> std::io::Result<()> {
+    match hidden.iter().position(|p| p == game) {
+        Some(i) => drop(hidden.remove(i)),
+        None => hidden.push(game.to_path_buf()),
     }
-    let text: Vec<_> = recent.iter().map(|p| p.to_string_lossy()).collect();
-    let _ = fs::write(path, text.join("\n"));
+    save_list(&hidden_path(), hidden)
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {

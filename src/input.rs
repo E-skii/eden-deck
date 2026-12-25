@@ -17,6 +17,8 @@ pub enum Action {
     PageDown,
     Accept,
     Settings,
+    /// Open the menu for the highlighted game.
+    Manage,
     Cancel,
 }
 
@@ -33,8 +35,12 @@ impl Input {
         let combo = matches!(button, Button::Back | Button::Start)
             && held.contains(&Button::Back)
             && held.contains(&Button::Start);
+        if combo && new {
+            // Start was part of the combination, so letting go of it must not open a game menu.
+            held.remove(&Button::Start);
+            return Some(Action::Menu);
+        }
         match button {
-            _ if combo && new => Some(Action::Menu),
             Button::Y => Some(Action::Settings),
             Button::DPadUp => Some(Action::Up),
             Button::DPadDown => Some(Action::Down),
@@ -46,12 +52,13 @@ impl Input {
         }
     }
 
-    /// A and B act on release, so the press is not carried into the game when it resumes.
+    /// Start waits for release to see whether Select joins it. A and B act on release, so the press is not carried into the game when it resumes.
     pub fn button_up(&mut self, pad: u32, button: Button) -> Option<Action> {
         let was_held = self.held.entry(pad).or_default().remove(&button);
         match button {
             Button::A if was_held => Some(Action::Accept),
             Button::B if was_held => Some(Action::Cancel),
+            Button::Start if was_held => Some(Action::Manage),
             _ => None,
         }
     }
@@ -61,6 +68,7 @@ impl Input {
         for held in self.held.values_mut() {
             held.remove(&Button::A);
             held.remove(&Button::B);
+            held.remove(&Button::Start);
         }
     }
 
@@ -92,6 +100,7 @@ impl Input {
             Event::KeyDown { keycode: Some(key), repeat: false, .. } => match key {
                 Keycode::F1 => Some(Action::Menu),
                 Keycode::F2 => Some(Action::Settings),
+                Keycode::F3 => Some(Action::Manage),
                 Keycode::Up => Some(Action::Up),
                 Keycode::Down => Some(Action::Down),
                 Keycode::Left => Some(Action::Left),
@@ -124,6 +133,19 @@ mod tests {
         input.button_up(0, Button::Back);
         assert_eq!(input.button_down(0, Button::Start), None);
         assert_eq!(input.button_down(1, Button::Back), None, "two pads must not combine");
+    }
+
+    #[test]
+    fn start_alone_manages_a_game() {
+        let mut input = Input::default();
+        input.button_down(0, Button::Start);
+        assert_eq!(input.button_up(0, Button::Start), Some(Action::Manage));
+        for (first, second) in [(Button::Back, Button::Start), (Button::Start, Button::Back)] {
+            input.button_down(0, first);
+            input.button_down(0, second);
+            assert_eq!(input.button_up(0, Button::Start), None);
+            input.button_up(0, Button::Back);
+        }
     }
 
     #[test]

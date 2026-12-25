@@ -48,11 +48,15 @@ enum Screen {
     Dashboard { from_home: bool },
     /// Asks for the Eden AppImage when it cannot be found.
     Setup,
+    /// The menu for one game.
+    Manage,
     /// GitHub username and token, before updating.
     SignIn,
     /// The file browser, and the dashboard to return to (`None` means setup).
     Browse { dashboard_from_home: Option<bool> },
 }
+
+const MANAGE_BUTTONS: usize = 3;
 
 const SETUP_BUTTONS: [&str; 3] = ["Find Eden", "Check again", "Not now"];
 
@@ -67,6 +71,9 @@ struct App {
     sign_in: SignIn,
     clipboard: ClipboardUtil,
     recent: Vec<PathBuf>,
+    hidden: Vec<PathBuf>,
+    /// The game whose menu is open, and the highlighted button.
+    managing: Option<(PathBuf, usize)>,
     config: Config,
     eden: Option<Eden>,
     /// The game Eden was started with; `None` when Eden was opened on its own.
@@ -105,6 +112,8 @@ impl App {
             sign_in: SignIn::default(),
             clipboard,
             recent: config::load_recent(),
+            hidden: config::load_hidden(),
+            managing: None,
             config,
             eden: None,
             playing: None,
@@ -139,16 +148,25 @@ impl App {
         self.eden.is_none() || self.screen != Screen::Game
     }
 
-    /// Games in home screen order: recently played first, then the rest by name.
+    /// Games on screen: recently played first, then the rest by name. Hidden games only
+    /// appear under All games.
     fn shelf(&self) -> Vec<&Game> {
-        let mut shelf = self.recent_games();
+        let mut shelf = self.played();
         shelf.extend(self.games.iter().filter(|g| !self.recent.contains(&g.path)));
+        shelf.retain(|g| self.home.library || !self.hidden.contains(&g.path));
         shelf
     }
 
     /// Recent games that still exist.
-    fn recent_games(&self) -> Vec<&Game> {
+    fn played(&self) -> Vec<&Game> {
         self.recent.iter().filter_map(|p| self.games.iter().find(|g| &g.path == p)).collect()
+    }
+
+    /// Recent games to offer in Quick Access.
+    fn recent_games(&self) -> Vec<&Game> {
+        let mut recent = self.played();
+        recent.retain(|g| !self.hidden.contains(&g.path));
+        recent
     }
 
     fn is_playing(&self, game: &Path) -> bool {
@@ -246,6 +264,8 @@ impl App {
     fn handle(&mut self, action: Action) -> bool {
         match (self.screen, action) {
             (Screen::Setup | Screen::SignIn, Action::Menu) => {}
+            (Screen::Manage, Action::Menu) => self.go_home(),
+            (Screen::Manage, _) => self.handle_manage(action),
             (Screen::SignIn, _) => self.handle_sign_in(action),
             (Screen::Setup, _) => self.handle_setup(action),
             (Screen::Browse { dashboard_from_home }, Action::Menu) => self.close_browser(dashboard_from_home),
@@ -332,7 +352,17 @@ impl App {
             self.confirm = None;
         }
         let playing = self.eden.is_some();
-        match self.home.handle(action, self.games.len(), playing) {
+        let count = self.shelf().len();
+        if action == Action::Manage && self.home.focus == Focus::Games {
+            let selected = self.home.selected.min(count.saturating_sub(1));
+            if let Some(path) = self.shelf().get(selected).map(|g| g.path.clone()) {
+                self.managing = Some((path, 0));
+                self.screen = Screen::Manage;
+                self.message = None;
+            }
+            return true;
+        }
+        match self.home.handle(action, count, playing) {
             Some(HomeChoice::Settings) => self.open_dashboard(Tab::Settings),
             Some(HomeChoice::Dock(button)) => match button {
                 DockButton::Library => {
@@ -356,16 +386,8 @@ impl App {
                 }
             },
             Some(HomeChoice::Game(position)) => {
-                let Some(path) = self.shelf().get(position).map(|g| g.path.clone()) else { return true };
-                if self.is_playing(&path) {
-                    self.resume();
-                } else if !playing {
-                    self.message = None;
-                    self.launch(Some(path));
-                } else if self.confirm == Some(Confirm::Switch) {
-                    self.switch_to(Some(Some(path)));
-                } else {
-                    self.confirm = Some(Confirm::Switch);
+                if let Some(path) = self.shelf().get(position).map(|g| g.path.clone()) {
+                    self.play(path);
                 }
             }
             None => {}
@@ -415,6 +437,42 @@ impl App {
                 self.message = None;
             }
             Err(error) => self.message = Some(format!("Could not update: {error}")),
+        }
+    }
+
+    /// Resumes or starts a game. Replacing a paused one takes a second press.
+    fn play(&mut self, path: PathBuf) {
+        if self.is_playing(&path) {
+            self.resume();
+        } else if self.eden.is_none() {
+            self.message = None;
+            self.launch(Some(path));
+        } else if self.confirm == Some(Confirm::Switch) {
+            self.switch_to(Some(Some(path)));
+        } else {
+            self.confirm = Some(Confirm::Switch);
+        }
+    }
+
+    fn handle_manage(&mut self, action: Action) {
+        let Some((path, selected)) = self.managing.clone() else { return self.go_home() };
+        match action {
+            Action::Left => self.managing = Some((path, selected.saturating_sub(1))),
+            Action::Right => self.managing = Some((path, (selected + 1).min(MANAGE_BUTTONS - 1))),
+            Action::Cancel => self.go_home(),
+            Action::Accept => {
+                self.go_home();
+                match selected {
+                    0 => self.play(path),
+                    1 => {
+                        if let Err(error) = config::toggle_hidden(&mut self.hidden, &path) {
+                            self.message = Some(format!("Could not save that: {error}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 
@@ -547,6 +605,7 @@ impl App {
                 title: game.title.clone(),
                 note: match () {
                     _ if self.is_playing(&game.path) && !closing => "Paused. Press A to resume",
+                    _ if self.hidden.contains(&game.path) => "Hidden from home",
                     _ if self.recent.first() == Some(&game.path) => "Last played",
                     _ => "",
                 }
@@ -572,6 +631,9 @@ impl App {
         } else if self.eden.is_some() {
             hints.push(("B", "Resume"));
         }
+        if self.home.focus == Focus::Games && !cards.is_empty() {
+            hints.push(("START", "Manage"));
+        }
         hints.push(("SELECT + START", "Quick access"));
         let settings_focused = self.home.focus == Focus::Settings;
         let screen = if self.home.library {
@@ -593,7 +655,8 @@ impl App {
                     DockButton::Exit => (Icon::Power, "Exit".into()),
                 })
                 .collect();
-            ui::Screen::Home { cards, selected, focus, dock }
+            let all_hidden = cards.is_empty() && !self.games.is_empty();
+            ui::Screen::Home { cards, selected, focus, dock, all_hidden }
         };
         (screen, note, hints)
     }
@@ -712,6 +775,25 @@ impl App {
         (screen, None, vec![("A", "Select"), ("B", "Cancel")])
     }
 
+    fn manage_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
+        let Some((path, selected)) = &self.managing else { return self.home_view() };
+        let title = self.games.iter().find(|g| &g.path == path).map_or_else(String::new, |g| g.title.clone());
+        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let (toggle, help) = if self.hidden.contains(path) {
+            ("Show on home", "Hidden from the home screen.")
+        } else {
+            ("Hide from home", "Hidden games stay in All games. Nothing is deleted.")
+        };
+        let play = if self.is_playing(path) { "Resume" } else { "Play" };
+        let screen = ui::Screen::Dialog {
+            title,
+            lines: vec![file, help.into()],
+            buttons: [play, toggle, "Cancel"].map(String::from).to_vec(),
+            selected: *selected,
+        };
+        (screen, None, vec![("A", "Select"), ("B", "Back")])
+    }
+
     fn browser_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
         let Some(picker) = &self.picker else { return self.setup_view() };
         let entries = picker
@@ -739,6 +821,7 @@ impl App {
         let (screen, note, hints) = match self.screen {
             Screen::Setup => self.setup_view(),
             Screen::SignIn => self.sign_in_view(),
+            Screen::Manage => self.manage_view(),
             Screen::Browse { .. } => self.browser_view(),
             Screen::Dashboard { .. } => self.panel_view(),
             _ => self.home_view(),
