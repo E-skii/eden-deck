@@ -148,7 +148,7 @@ impl Setting {
 
 /// Player 1's A binding says which way round the buttons are: the right-hand button of an
 /// SDL pad (1) matches the Switch's position, the bottom one (0) means swapped.
-fn face_buttons(ini: &str) -> &'static str {
+pub fn face_buttons(ini: &str) -> &'static str {
     let mut in_section = false;
     for line in ini.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -169,7 +169,7 @@ fn face_buttons(ini: &str) -> &'static str {
 }
 
 /// Trades player 1's A with B and X with Y, by renaming their lines.
-fn swap_face_buttons(ini: &str) -> String {
+pub fn swap_face_buttons(ini: &str) -> String {
     let mut in_section = false;
     let lines: Vec<String> = ini
         .lines()
@@ -188,6 +188,44 @@ fn swap_face_buttons(ini: &str) -> String {
             line.to_string()
         })
         .collect();
+    lines.join("\n") + "\n"
+}
+
+/// The value of `key` in `[section]`, without quotes.
+pub fn raw<'a>(ini: &'a str, section: &str, key: &str) -> Option<&'a str> {
+    let header = format!("[{section}]");
+    let mut in_section = false;
+    ini.lines().map(str::trim).find_map(|line| {
+        if line.starts_with('[') {
+            in_section = line == header;
+        }
+        let value = line.strip_prefix(key)?.strip_prefix('=')?;
+        in_section.then(|| value.trim_matches('"'))
+    })
+}
+
+/// Sets several `key=value` lines in `[section]`, replacing any with the same keys.
+pub fn set_lines(ini: &str, section: &str, entries: &[(String, String)]) -> String {
+    let header = format!("[{section}]");
+    let added = entries.iter().map(|(key, value)| format!("{key}={value}"));
+    let mut lines = Vec::new();
+    let (mut in_section, mut done) = (false, false);
+    for line in ini.lines() {
+        if line.trim().starts_with('[') {
+            in_section = line.trim() == header;
+            lines.push(line.to_string());
+            if in_section && !done {
+                lines.extend(added.clone());
+                done = true;
+            }
+        } else if !(in_section && line.split_once('=').is_some_and(|(k, _)| entries.iter().any(|e| e.0 == k))) {
+            lines.push(line.to_string());
+        }
+    }
+    if !done {
+        lines.push(header);
+        lines.extend(added);
+    }
     lines.join("\n") + "\n"
 }
 
@@ -212,7 +250,7 @@ pub fn register_folders(path: &Path, games: &[PathBuf], content: &[PathBuf]) -> 
 }
 
 /// Rewrites Eden's file if `change` alters it, keeping a one-time backup of the original.
-fn edit(path: &Path, change: impl FnOnce(&str) -> String) -> io::Result<()> {
+pub fn edit(path: &Path, change: impl FnOnce(&str) -> String) -> io::Result<()> {
     let path = fs::canonicalize(path)?; // edit the target if the file is a symlink
     let ini = fs::read_to_string(&path)?;
     let changed = change(&ini);

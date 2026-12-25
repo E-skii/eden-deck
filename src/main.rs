@@ -2,6 +2,7 @@
 
 mod art;
 mod config;
+mod controls;
 mod dashboard;
 mod gfx;
 mod home;
@@ -19,6 +20,7 @@ mod ui;
 mod update;
 
 use config::{Config, Game};
+use controls::{Pad, Setup};
 use dashboard::{Choice, Dashboard, Tab, Tile, RECENT, TABS};
 use gfx::{Frame, Icon};
 use home::{DockButton, Focus, Home, HomeChoice};
@@ -26,7 +28,7 @@ use hotkeys::Hotkey;
 use input::{Action, Input};
 use picker::{Kind, Picked, Picker};
 use process::Eden;
-use sdl2::{clipboard::ClipboardUtil, event::Event, keyboard::{Keycode, Mod}, pixels::PixelFormatEnum, render::Canvas, video::Window, VideoSubsystem};
+use sdl2::{clipboard::ClipboardUtil, controller::GameController, event::Event, keyboard::{Keycode, Mod}, pixels::PixelFormatEnum, render::Canvas, video::Window, VideoSubsystem};
 use settings::SETTINGS;
 use signin::SignIn;
 use ui::Hit;
@@ -71,6 +73,9 @@ struct App {
     /// A running `build.sh`.
     update: Option<Update>,
     sign_in: SignIn,
+    /// The controller last used, and how to set Eden up for it.
+    pad: Option<Pad>,
+    setup: Setup,
     clipboard: ClipboardUtil,
     recent: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
@@ -112,6 +117,8 @@ impl App {
             found,
             update: None,
             sign_in: SignIn::default(),
+            pad: None,
+            setup: Setup::load(),
             clipboard,
             recent: config::load_recent(),
             hidden: config::load_hidden(),
@@ -229,6 +236,12 @@ impl App {
             self.setup_button = 0;
             return;
         };
+        let ini = self.config.eden_config_path();
+        if self.eden.is_none() && ini.is_file() {
+            if let Err(error) = controls::prepare(&ini, &self.setup, self.pad.as_ref()) {
+                self.message = Some(format!("Could not set up the controller: {error}"));
+            }
+        }
         match Eden::launch(&program, game.as_deref()) {
             Ok(running) => {
                 if let Some(game) = &game {
@@ -548,6 +561,7 @@ impl App {
             Choice::Close => self.close_dashboard(),
             Choice::Change { setting, forward } => self.change(setting, forward),
             Choice::ApplyAndRestart => self.switch_to(Some(self.playing.clone())),
+            Choice::Setup { forward } => self.change_setup(forward),
             Choice::FindEden => {
                 if let Screen::Dashboard { from_home } = self.screen {
                     self.browse(Some(from_home));
@@ -581,6 +595,16 @@ impl App {
             },
         }
         true
+    }
+
+    fn change_setup(&mut self, forward: bool) {
+        let choices = Setup::choices(&self.config.eden_config_path());
+        let at = choices.iter().position(|c| *c == self.setup).unwrap_or(0);
+        let next = if forward { (at + 1).min(choices.len() - 1) } else { at.saturating_sub(1) };
+        self.setup = choices[next].clone();
+        if let Err(error) = self.setup.save() {
+            self.message = Some(format!("Could not save that: {error}"));
+        }
     }
 
     fn value(&self, setting: usize) -> &str {
@@ -781,6 +805,15 @@ impl App {
                         changed: false,
                     });
                 }
+                if tab == Tab::Controller {
+                    let choices = Setup::choices(&self.config.eden_config_path());
+                    rows.push(ui::Row {
+                        label: "Button setup".into(),
+                        value: self.setup.label().into(),
+                        position: choices.iter().position(|c| *c == self.setup).map(|i| (i, choices.len())),
+                        changed: false,
+                    });
+                }
                 let apply = playing.then(|| {
                     let label = if self.dashboard.confirming { "Press A again to restart" } else { "Apply and restart game" };
                     label.to_string()
@@ -798,7 +831,12 @@ impl App {
             _ => ("Eden Deck".into(), "Nothing is running"),
         };
         let art = game.and_then(|g| g.art.clone());
-        (ui::Screen::Panel { heading, subtitle: subtitle.into(), art, panel }, note, hints)
+        let subtitle = match (self.dashboard.tab, &self.pad) {
+            (Tab::Controller, Some(pad)) => format!("Detected: {}", pad.name),
+            (Tab::Controller, None) => "No controller detected. Use a Gamepad layout in Steam.".into(),
+            _ => subtitle.to_string(),
+        };
+        (ui::Screen::Panel { heading, subtitle, art, panel }, note, hints)
     }
 
     fn setup_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
@@ -907,6 +945,15 @@ fn present(canvas: &mut Canvas<Window>, frame: &Frame) -> Result<(), String> {
     Ok(())
 }
 
+/// The controller last pressed, or else the first one.
+fn active_pad(pads: &[GameController], active: Option<u32>) -> Option<Pad> {
+    let chosen = pads.iter().position(|p| Some(p.instance_id()) == active).unwrap_or(0);
+    let pad = controls::describe(pads.get(chosen)?, 0)?;
+    // Eden numbers identical controllers in the order they appear.
+    let port = pads[..chosen].iter().filter_map(|p| controls::describe(p, 0)).filter(|p| p.guid == pad.guid).count();
+    Some(Pad { port, ..pad })
+}
+
 fn main() -> Result<(), String> {
     // Without this SDL ignores the controller while Eden has focus.
     sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
@@ -915,7 +962,8 @@ fn main() -> Result<(), String> {
     let controllers = sdl.game_controller()?;
     let mut events = sdl.event_pump()?;
     let mut painter = ui::Painter::new();
-    let mut pads = Vec::new();
+    let mut pads: Vec<GameController> = Vec::new();
+    let mut active = None;
     let mut input = Input::default();
     let mut app = App::new(video.clipboard());
     let mut canvas: Option<Canvas<Window>> = None;
@@ -956,9 +1004,21 @@ fn main() -> Result<(), String> {
                 Event::Quit { .. } => break 'running,
                 Event::Window { .. } => drawn = None,
                 Event::ControllerDeviceAdded { which, .. } => match controllers.open(which) {
-                    Ok(pad) => pads.push(pad),
+                    Ok(pad) => {
+                        pads.push(pad);
+                        app.pad = active_pad(&pads, active);
+                    }
                     Err(error) => eprintln!("could not open controller: {error}"),
                 },
+                Event::ControllerDeviceRemoved { which, .. } => {
+                    pads.retain(|pad| pad.instance_id() != which);
+                    app.pad = active_pad(&pads, active);
+                }
+                // The controller you are pressing buttons on is the one Eden should use.
+                Event::ControllerButtonDown { which, .. } if active != Some(which) => {
+                    active = Some(which);
+                    app.pad = active_pad(&pads, active);
+                }
                 _ => {}
             }
             app.keyboard(&event);

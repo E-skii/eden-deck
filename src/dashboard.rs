@@ -38,6 +38,8 @@ pub enum Choice {
     Change { setting: usize, forward: bool },
     ApplyAndRestart,
     FindEden,
+    /// Step through the ways of setting up the controller.
+    Setup { forward: bool },
 }
 
 #[derive(Default)]
@@ -126,9 +128,8 @@ impl Dashboard {
             }
             Tab::Settings | Tab::Controller => {
                 let shown = shown_settings(self.tab);
-                // The Settings tab also has a row for where Eden is.
-                let find_eden = usize::from(self.tab == Tab::Settings);
-                let rows = shown.len() + find_eden + usize::from(playing);
+                // After the settings comes one more row: where Eden is, or the controller setup.
+                let rows = shown.len() + 1 + usize::from(playing);
                 let row = self.selected.min(rows - 1);
                 match action {
                     Action::Up => self.selected = (row + rows - 1) % rows,
@@ -136,8 +137,11 @@ impl Dashboard {
                     Action::Left | Action::Right | Action::Accept if row < shown.len() => {
                         return Some(Choice::Change { setting: shown.start + row, forward: action != Action::Left });
                     }
-                    Action::Accept if row < shown.len() + find_eden => return Some(Choice::FindEden),
-                    Action::Accept => return self.confirmed(Choice::ApplyAndRestart, needs_confirm),
+                    Action::Accept if row == shown.len() && self.tab == Tab::Settings => return Some(Choice::FindEden),
+                    Action::Left | Action::Right | Action::Accept if row == shown.len() && self.tab == Tab::Controller => {
+                        return Some(Choice::Setup { forward: action != Action::Left });
+                    }
+                    Action::Accept if row > shown.len() => return self.confirmed(Choice::ApplyAndRestart, needs_confirm),
                     _ => {}
                 }
                 None

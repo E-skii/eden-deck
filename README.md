@@ -23,9 +23,12 @@ Access without deleting anything; it stays in **All games**, where **Start** can
 - **Settings:** resolution, console mode, filter, anti-aliasing, V-Sync, GPU accuracy, async
   shaders, speed limit and volume. These apply the next time a game starts.
 
-- **Controller:** (L1 / R1 to switch tabs) player 1's controller type, A/B and X/Y swap, vibration,
+- **Controller:** (L1 / R1 to switch tabs) shows the controller detected. **Button setup** is
+  **Automatic** (before a game, if player 1 is bound to a different controller than the one you are
+  using, it is set up for yours; a swapped A/B layout is kept), **Leave as is**, or one of your saved
+  Eden input profiles (applied exactly as saved). Also player 1's controller type, A/B and X/Y swap, vibration,
   vibration strength and motion controls. These also apply the next time a game starts. Button
-  mapping itself is done in Eden; the swap needs a controller already set up there.
+  remapping of single buttons is done in Eden. Players 2 and up are not changed.
 
 Quick Access sends Eden's **default** keyboard shortcuts, so rebinding them in Eden breaks those
 tiles. Settings are written to `~/.config/eden/qt-config.ini`; the original is kept beside it as
