@@ -1,6 +1,11 @@
 //! What is on the dashboard and how the controller moves around it.
 
-use crate::{hotkeys::Hotkey, input::Action, settings::{CONTROLLER_FROM, PERFORMANCE_FROM, SETTINGS}};
+use crate::{
+    hotkeys::Hotkey,
+    input::Action,
+    preferences,
+    settings::{CONTROLLER_FROM, PERFORMANCE_FROM, SETTINGS},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tile {
@@ -23,7 +28,12 @@ pub enum Tab {
     #[default]
     Quick,
     Tools,
+    /// Eden Deck preferences.
     Settings,
+    /// Eden Deck sound output controls.
+    AudioSetup,
+    /// Settings stored in Eden's emulator configuration.
+    EdenSettings,
     Performance,
     Controller,
 }
@@ -33,7 +43,9 @@ impl Tab {
         match self {
             Tab::Quick => "Quick access",
             Tab::Tools => "Game tools",
-            Tab::Settings => "Settings",
+            Tab::Settings => "Eden Deck settings",
+            Tab::AudioSetup => "Audio setup",
+            Tab::EdenSettings => "Eden settings",
             Tab::Performance => "Performance",
             Tab::Controller => "Controller",
         }
@@ -46,8 +58,14 @@ pub enum Choice {
     Close,
     Tile(Tile),
     Change { setting: usize, forward: bool },
+    AppSetting { setting: usize, forward: bool },
+    AudioOutput { forward: bool },
     ApplyAndRestart,
     FindEden,
+    OpenAudioSetup,
+    OpenEdenSettings,
+    TestAudio,
+    RefreshAudio,
     /// Step through the ways of setting up the controller.
     Setup { forward: bool },
     FrameGenSetup,
@@ -91,7 +109,8 @@ pub fn shown_settings(tab: Tab) -> std::ops::Range<usize> {
     match tab {
         Tab::Controller => CONTROLLER_FROM..SETTINGS.len(),
         Tab::Performance => PERFORMANCE_FROM..CONTROLLER_FROM,
-        _ => 0..PERFORMANCE_FROM,
+        Tab::EdenSettings => 0..PERFORMANCE_FROM,
+        _ => 0..0,
     }
 }
 
@@ -131,6 +150,16 @@ impl Dashboard {
         if self.tab == self.root {
             return false;
         }
+        if self.tab == Tab::AudioSetup {
+            self.enter(Tab::Settings);
+            self.selected = preferences::SETTINGS.len() + 2;
+            return true;
+        }
+        if self.tab == Tab::EdenSettings {
+            self.enter(Tab::Settings);
+            self.selected = preferences::SETTINGS.len() + 3;
+            return true;
+        }
         let from = Tile::Page(self.tab);
         let at = rows(Tab::Quick, playing).concat().iter().position(|&t| t == from);
         self.enter(Tab::Quick);
@@ -157,12 +186,44 @@ impl Dashboard {
                 self.selected = navigate(&rows, self.selected, action);
                 None
             }
-            Tab::Settings | Tab::Performance | Tab::Controller => {
+            Tab::Settings => {
+                let setting_count = preferences::SETTINGS.len();
+                let rows = setting_count + 4;
+                let row = self.selected.min(rows - 1);
+                match action {
+                    Action::Up => self.selected = (row + rows - 1) % rows,
+                    Action::Down => self.selected = (row + 1) % rows,
+                    Action::Left | Action::Right | Action::Accept if row < setting_count => {
+                        return Some(Choice::AppSetting { setting: row, forward: action != Action::Left });
+                    }
+                    Action::Accept if row == setting_count => return Some(Choice::FindEden),
+                    Action::Accept if row == setting_count + 1 => return Some(Choice::FrameGenSetup),
+                    Action::Accept if row == setting_count + 2 => return Some(Choice::OpenAudioSetup),
+                    Action::Accept => return Some(Choice::OpenEdenSettings),
+                    _ => {}
+                }
+                None
+            }
+            Tab::AudioSetup => {
+                let rows = 3;
+                let row = self.selected.min(rows - 1);
+                match action {
+                    Action::Up => self.selected = (row + rows - 1) % rows,
+                    Action::Down => self.selected = (row + 1) % rows,
+                    Action::Left | Action::Right | Action::Accept if row == 0 => {
+                        return Some(Choice::AudioOutput { forward: action != Action::Left });
+                    }
+                    Action::Accept if row == 1 => return Some(Choice::TestAudio),
+                    Action::Accept => return Some(Choice::RefreshAudio),
+                    _ => {}
+                }
+                None
+            }
+            Tab::EdenSettings | Tab::Performance | Tab::Controller => {
                 let shown = shown_settings(self.tab);
                 // Rows after the settings: where Eden is and frame generation setup, or the
                 // controller setup.
                 let extra = match self.tab {
-                    Tab::Settings => 2,
                     Tab::Controller => 1,
                     _ => 0,
                 };
@@ -231,5 +292,21 @@ mod tests {
         assert_eq!(press(&mut d, Action::Cancel), Some(Choice::Close));
         d.open(Tab::Settings);
         assert_eq!(press(&mut d, Action::Cancel), Some(Choice::Close), "opened directly, so B closes");
+    }
+
+    #[test]
+    fn audio_setup_is_nested_under_eden_deck_settings() {
+        let mut d = Dashboard::default();
+        d.open(Tab::Settings);
+        for _ in 0..preferences::SETTINGS.len() + 2 {
+            press(&mut d, Action::Down);
+        }
+        assert_eq!(press(&mut d, Action::Accept), Some(Choice::OpenAudioSetup));
+        d.enter(Tab::AudioSetup);
+        assert_eq!(press(&mut d, Action::Right), Some(Choice::AudioOutput { forward: true }));
+        press(&mut d, Action::Down);
+        assert_eq!(press(&mut d, Action::Accept), Some(Choice::TestAudio));
+        assert_eq!(press(&mut d, Action::Cancel), None);
+        assert_eq!((d.tab, d.selected), (Tab::Settings, preferences::SETTINGS.len() + 2));
     }
 }

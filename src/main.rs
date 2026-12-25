@@ -13,10 +13,13 @@ mod library;
 mod mouse;
 mod nsp;
 mod picker;
+mod preferences;
 mod process;
 mod settings;
+mod steam_shortcut;
 mod status;
 mod ui;
+mod ui_sounds;
 mod update;
 
 use config::{Config, Game};
@@ -27,10 +30,14 @@ use home::{DockButton, Focus, Home, HomeChoice};
 use hotkeys::Hotkey;
 use input::{Action, Input};
 use picker::{Kind, Picked, Picker};
+use preferences::{Preferences, Setting as AppSetting};
 use process::Eden;
-use sdl2::{controller::GameController, event::Event, pixels::PixelFormatEnum, render::Canvas, video::Window, VideoSubsystem};
+use sdl2::{
+    controller::GameController, event::Event, pixels::PixelFormatEnum, render::Canvas, video::Window, AudioSubsystem, VideoSubsystem,
+};
 use settings::SETTINGS;
 use ui::Hit;
+use ui_sounds::Player as UiSounds;
 use update::Update;
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::mpsc::Receiver, time::{Duration, Instant}};
 
@@ -57,7 +64,7 @@ enum Screen {
     Browse { dashboard_from_home: Option<bool> },
 }
 
-const MANAGE_BUTTONS: usize = 3;
+const MANAGE_BUTTONS: usize = 4;
 
 const SETUP_BUTTONS: [&str; 3] = ["Find Eden", "Check again", "Not now"];
 
@@ -72,6 +79,8 @@ struct App {
     /// The controller last used, and how to set Eden up for it.
     pad: Option<Pad>,
     setup: Setup,
+    preferences: Preferences,
+    sounds: UiSounds,
     frame_gen: framegen::Status,
     /// A running lsfg-vk download.
     installing: Option<Receiver<Result<(), &'static str>>>,
@@ -100,11 +109,17 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(audio: Option<AudioSubsystem>) -> Self {
         let (config, message) = match Config::load() {
             Ok(config) => (config, None),
             Err(error) => (Config::default(), Some(error)),
         };
+        let (preferences, preference_message) = match Preferences::load() {
+            Ok(preferences) => (preferences, None),
+            Err(error) => (Preferences::default(), Some(error)),
+        };
+        let (sounds, audio_message) = UiSounds::new(audio, preferences.audio_device.as_deref());
+        let message = message.or(preference_message).or(audio_message);
         // Look in the usual places before asking.
         let screen = if config.find_eden().is_some() { Screen::Home } else { Screen::Setup };
         let mut found = config.scan_games();
@@ -116,6 +131,8 @@ impl App {
             update: None,
             pad: None,
             setup: Setup::load(),
+            preferences,
+            sounds,
             frame_gen: framegen::Status::default(),
             installing: None,
             recent: config::load_recent(),
@@ -191,7 +208,9 @@ impl App {
             if eden.closing() {
                 return;
             }
-            eden.pause();
+            if self.preferences.pause_on_quick_access {
+                eden.pause();
+            }
         }
         self.reload_ini();
         self.hotkey = None;
@@ -221,6 +240,11 @@ impl App {
 
     /// A running game stays paused while the home screen is up.
     fn go_home(&mut self) {
+        if let Some(eden) = &self.eden {
+            if !eden.closing() {
+                eden.pause();
+            }
+        }
         self.screen = Screen::Home;
         self.confirm = None;
     }
@@ -276,6 +300,9 @@ impl App {
 
     /// Returns false when the launcher should exit.
     fn handle(&mut self, action: Action) -> bool {
+        if self.screen != Screen::Game || action == Action::Menu {
+            self.sounds.play(action, &self.preferences);
+        }
         match (self.screen, action) {
             (Screen::Setup, Action::Menu) => {}
             (Screen::Manage, Action::Menu) => self.go_home(),
@@ -453,6 +480,20 @@ impl App {
         }
     }
 
+    fn add_steam_shortcut(&mut self, path: &Path) {
+        let Some(game) = self.games.iter().find(|game| game.path == path) else {
+            self.message = Some("Could not find that game in the library.".into());
+            return;
+        };
+        let result = steam_shortcut::launcher()
+            .and_then(|launcher| steam_shortcut::add(game, &launcher, self.preferences.shortcut_artwork));
+        self.message = Some(match result {
+            Ok(steam_shortcut::AddResult::Added) => format!("Added {} to Steam.", game.title),
+            Ok(steam_shortcut::AddResult::AlreadyAdded) => format!("{} is already in Steam.", game.title),
+            Err(error) => error,
+        });
+    }
+
     /// Resumes or starts a game. Replacing a paused one takes a second press.
     fn play(&mut self, path: PathBuf) {
         if self.is_playing(&path) {
@@ -482,6 +523,7 @@ impl App {
                             self.message = Some(format!("Could not save that: {error}"));
                         }
                     }
+                    2 => self.add_steam_shortcut(&path),
                     _ => {}
                 }
             }
@@ -509,6 +551,15 @@ impl App {
         match choice {
             Choice::Close => self.close_dashboard(),
             Choice::Change { setting, forward } => self.change(setting, forward),
+            Choice::AppSetting { setting, forward } => self.change_app_setting(setting, forward),
+            Choice::AudioOutput { forward } => self.change_audio_output(forward),
+            Choice::OpenAudioSetup => self.dashboard.enter(Tab::AudioSetup),
+            Choice::OpenEdenSettings => self.dashboard.enter(Tab::EdenSettings),
+            Choice::TestAudio => self.message = self.sounds.test().err().or(Some("Test sound played.".into())),
+            Choice::RefreshAudio => {
+                self.sounds.refresh_devices();
+                self.message = Some("Audio output list refreshed.".into());
+            }
             Choice::ApplyAndRestart => self.switch_to(Some(self.playing.clone())),
             Choice::Setup { forward } => self.change_setup(forward),
             Choice::FrameGenSetup => {
@@ -552,6 +603,60 @@ impl App {
         if let Err(error) = self.setup.save() {
             self.message = Some(format!("Could not save that: {error}"));
         }
+    }
+
+    fn change_app_setting(&mut self, setting: usize, forward: bool) {
+        let Some(&setting_key) = preferences::SETTINGS.get(setting) else { return };
+        let value = setting_key.step(&self.preferences, forward);
+        let previous = self.preferences.clone();
+        self.preferences.set(setting_key, value);
+        if let Err(error) = self.preferences.save() {
+            self.preferences = previous;
+            self.message = Some(error);
+            return;
+        }
+        if setting_key == AppSetting::PauseOnQuickAccess && matches!(self.screen, Screen::Dashboard { from_home: false }) {
+            if let Some(eden) = &self.eden {
+                if self.preferences.pause_on_quick_access {
+                    eden.pause();
+                } else {
+                    eden.resume();
+                }
+            }
+        }
+        self.message = match setting_key {
+            AppSetting::LaunchLastGame => Some("Saved. Takes effect next time Eden Deck opens.".into()),
+            AppSetting::PauseOnQuickAccess => Some("Saved. Quick Access pause behavior updated.".into()),
+            AppSetting::ShortcutArtwork => Some("Saved. New Steam shortcuts will use this choice.".into()),
+            AppSetting::UiSounds | AppSetting::SoundVolume => None,
+        };
+    }
+
+    fn change_audio_output(&mut self, forward: bool) {
+        let outputs = self.sounds.outputs();
+        if outputs.is_empty() {
+            self.message = Some("No audio outputs are available.".into());
+            return;
+        }
+        let current = outputs.iter().position(|device| *device == self.preferences.audio_device).unwrap_or(0);
+        let next = if forward { (current + 1).min(outputs.len() - 1) } else { current.saturating_sub(1) };
+        let device = outputs[next].clone();
+        if let Err(error) = self.sounds.set_device(device.as_deref()) {
+            self.message = Some(error);
+            return;
+        }
+        let previous = self.preferences.audio_device.clone();
+        self.preferences.audio_device = device.clone();
+        if let Err(error) = self.preferences.save() {
+            self.preferences.audio_device = previous.clone();
+            let _ = self.sounds.set_device(previous.as_deref());
+            self.message = Some(error);
+            return;
+        }
+        self.message = Some(match device {
+            Some(name) => format!("Audio output set to {name}."),
+            None => "Audio output set to the system default.".into(),
+        });
     }
 
     fn value(&self, setting: usize) -> &str {
@@ -760,21 +865,52 @@ impl App {
             Tile::Page(Tab::Performance) => ("Performance", Icon::Gauge),
             Tile::Page(Tab::Tools) => ("Game tools", Icon::Camera),
             Tile::Page(Tab::Controller) => ("Controller", Icon::Pad),
+            Tile::Page(Tab::Settings) => ("Eden Deck", Icon::Gear),
+            Tile::Page(Tab::AudioSetup) => ("Audio setup", Icon::VolumeUp),
+            Tile::Page(Tab::EdenSettings) => ("Eden settings", Icon::Gear),
             Tile::Page(_) => ("Settings", Icon::Gear),
         };
         let detail = match tile {
             Tile::Page(Tab::Performance) => Some("Graphics, FSR and frame generation"),
             Tile::Page(Tab::Tools) => Some("Screenshot, dock mode, filters and restart"),
             Tile::Page(Tab::Controller) => Some("Type, buttons, vibration and motion"),
-            Tile::Page(_) => Some("Volume, speed limit and setup"),
+            Tile::Page(Tab::Settings) => Some("Sounds, launch and app behavior"),
+            Tile::Page(Tab::AudioSetup) => Some("Choose and test audio output"),
+            Tile::Page(Tab::EdenSettings) => Some("Volume and speed limit"),
+            Tile::Page(_) => Some("Settings"),
             _ => None,
+        };
+        let help = match tile {
+            Tile::Resume => "Select to return to the running game.",
+            Tile::Home => "Return to Eden Deck. The game stays paused on the home screen.",
+            Tile::CloseGame => "Close Eden and return to Eden Deck. Unsaved progress may be lost.",
+            Tile::Restart => "Close and reopen the current game. Unsaved progress may be lost.",
+            Tile::Exit => "Close Eden Deck. A running game is closed first.",
+            Tile::OpenEden => "Open Eden without selecting a game.",
+            Tile::Rescan => "Search your configured game folders again and refresh the library.",
+            Tile::Live(Hotkey::Screenshot) => "Ask Eden to capture a screenshot using its default screenshot shortcut.",
+            Tile::Live(Hotkey::Docked) => "Toggle Eden's Docked and Handheld console profiles.",
+            Tile::Live(Hotkey::Filter) => "Cycle to the next graphics filter using Eden's default shortcut.",
+            Tile::Live(Hotkey::GpuMode) => "Cycle Eden's GPU accuracy mode using its default shortcut.",
+            Tile::Live(Hotkey::SpeedLimit) => "Cycle Eden's game speed limit using its default shortcut.",
+            Tile::Live(Hotkey::Mute) => "Mute or unmute the game's audio.",
+            Tile::Live(Hotkey::VolumeDown) => "Lower the game's audio volume.",
+            Tile::Live(Hotkey::VolumeUp) => "Raise the game's audio volume.",
+            Tile::FrameGen => "Cycle frame generation. LSFG setup and Lossless Scaling are required.",
+            Tile::Page(Tab::Performance) => "Open video settings, including resolution, FSR and frame generation.",
+            Tile::Page(Tab::Tools) => "Open in-game actions such as screenshot, dock mode and graphics filters.",
+            Tile::Page(Tab::Controller) => "Open controller type, button layout, vibration and motion settings.",
+            Tile::Page(Tab::Settings) => "Open Eden Deck preferences and links to audio and Eden settings.",
+            Tile::Page(Tab::AudioSetup) => "Choose the sound output device, test it, and refresh the device list.",
+            Tile::Page(Tab::EdenSettings) => "Open settings stored in Eden's emulator configuration.",
+            Tile::Page(_) => "Select to open this settings page.",
         };
         let label = match tile {
             Tile::FrameGen if self.value(index_of("multiplier")) != "1" => format!("{label} {}x", self.value(index_of("multiplier"))),
             Tile::FrameGen => format!("{label} off"),
             _ => label.into(),
         };
-        ui::Tile { label, icon, detail: detail.map(String::from), warning: false }
+        ui::Tile { label, icon, detail: detail.map(String::from), help, warning: false }
     }
 
     fn panel_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
@@ -805,7 +941,93 @@ impl App {
                 let panel = ui::Panel::Tiles { title: tab.title(), back: tab != Tab::Quick, rows, selected };
                 (panel, note, vec![("A", "Select"), ("B", "Back")])
             }
-            tab @ (Tab::Settings | Tab::Performance | Tab::Controller) => {
+            Tab::Settings => {
+                let mut rows: Vec<ui::Row> = preferences::SETTINGS
+                    .iter()
+                    .map(|setting| ui::Row {
+                        label: setting.label().into(),
+                        value: setting.shown(&self.preferences),
+                        help: setting.help(),
+                        position: setting.position(&self.preferences),
+                        changed: false,
+                    })
+                    .collect();
+                let eden = self.config.find_eden();
+                let name = eden.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+                rows.push(ui::Row {
+                    label: "Eden AppImage".into(),
+                    value: name.unwrap_or_else(|| "Not found".into()),
+                    help: "Select this row to browse for Eden's AppImage. Eden must be installed separately.",
+                    position: None,
+                    changed: false,
+                });
+                let value = if self.installing.is_some() { "Installing..." } else { self.frame_gen.label() };
+                rows.push(ui::Row {
+                    label: "Frame gen setup".into(),
+                    value: value.into(),
+                    help: "Select to install or check LSFG. Follow the instructions to enable frame generation in Eden.",
+                    position: None,
+                    changed: false,
+                });
+                rows.push(ui::Row {
+                    label: "Audio setup".into(),
+                    value: "Output and test sound".into(),
+                    help: "Select to choose an output device, play a test tone, or refresh the device list.",
+                    position: None,
+                    changed: false,
+                });
+                let panel = ui::Panel::List {
+                    title: Tab::Settings.title(),
+                    rows,
+                    apply: Some("Eden emulator settings".into()),
+                    apply_help: Some("Select to open Eden's own settings. Changes there are saved separately from Eden Deck preferences."),
+                    selected,
+                    warning: false,
+                };
+                (panel, None, vec![("B", "Back"), ("< >", "Saved automatically")])
+            }
+            Tab::AudioSetup => {
+                let outputs = self.sounds.outputs();
+                let selected_output = outputs.iter().position(|device| *device == self.preferences.audio_device);
+                let output_label = selected_output
+                    .map(|i| outputs[i].as_deref().unwrap_or("System default").to_string())
+                    .or_else(|| self.preferences.audio_device.as_ref().map(|device| format!("Unavailable: {device}")))
+                    .unwrap_or_else(|| "System default".into());
+                let position = selected_output.map(|i| (i, outputs.len()));
+                let rows = vec![
+                    ui::Row {
+                        label: "Audio output".into(),
+                        value: output_label,
+                        help: "Choose the device for Eden Deck's interface sounds. Use left/right or the arrows to switch.",
+                        position,
+                        changed: false,
+                    },
+                    ui::Row {
+                        label: "Test sound".into(),
+                        value: "Play test tone".into(),
+                        help: "Select to play a short test tone through the chosen output, even if UI sounds are off.",
+                        position: None,
+                        changed: false,
+                    },
+                    ui::Row {
+                        label: "Refresh devices".into(),
+                        value: format!("{} outputs", outputs.len().saturating_sub(1)),
+                        help: "Select after connecting or disconnecting an audio device to reload the list.",
+                        position: None,
+                        changed: false,
+                    },
+                ];
+                let panel = ui::Panel::List {
+                    title: Tab::AudioSetup.title(),
+                    rows,
+                    apply: None,
+                    apply_help: None,
+                    selected,
+                    warning: false,
+                };
+                (panel, None, vec![("A", "Select"), ("B", "Back"), ("< >", "Choose output")])
+            }
+            tab @ (Tab::EdenSettings | Tab::Performance | Tab::Controller) => {
                 let mut rows: Vec<ui::Row> = dashboard::shown_settings(tab)
                     .map(|i| {
                         let s = &SETTINGS[i];
@@ -813,6 +1035,7 @@ impl App {
                         ui::Row {
                             label: s.label.into(),
                             value: if known { s.shown(self.value(i)) } else { "-".into() },
+                            help: s.help(),
                             position: if known { s.position(self.value(i)) } else { None },
                             changed: if s.key() == settings::FSR_MODE {
                                 ["resolution_setup", "scaling_filter"].iter().any(|k| self.pending.contains_key(&index_of(k)))
@@ -822,23 +1045,12 @@ impl App {
                         }
                     })
                     .collect();
-                if tab == Tab::Settings {
-                    let eden = self.config.find_eden();
-                    let name = eden.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-                    rows.push(ui::Row {
-                        label: "Eden AppImage".into(),
-                        value: name.unwrap_or_else(|| "Not found".into()),
-                        position: None,
-                        changed: false,
-                    });
-                    let value = if self.installing.is_some() { "Installing..." } else { self.frame_gen.label() };
-                    rows.push(ui::Row { label: "Frame gen setup".into(), value: value.into(), position: None, changed: false });
-                }
                 if tab == Tab::Controller {
                     let choices = Setup::choices(&self.config.eden_config_path());
                     rows.push(ui::Row {
                         label: "Button setup".into(),
                         value: self.setup.label().into(),
+                        help: "Choose automatic controller setup, leave Eden's current mapping unchanged, or load a saved profile.",
                         position: choices.iter().position(|c| *c == self.setup).map(|i| (i, choices.len())),
                         changed: false,
                     });
@@ -849,12 +1061,22 @@ impl App {
                 });
                 let note = self.dashboard.confirming.then(|| "Unsaved progress is lost.".to_string());
                 let hint = if playing { "Applies at next launch" } else { "Saved automatically" };
-                let panel = ui::Panel::List { title: tab.title(), rows, apply, selected, warning: self.dashboard.confirming };
+                let panel = ui::Panel::List {
+                    title: tab.title(),
+                    rows,
+                    apply,
+                    apply_help: playing.then_some("Apply changed Eden settings by restarting the game. Unsaved progress may be lost."),
+                    selected,
+                    warning: self.dashboard.confirming,
+                };
                 (panel, note, vec![("B", "Back"), ("< >", hint)])
             }
         };
+        let game_running = playing
+            && matches!(self.screen, Screen::Dashboard { from_home: false })
+            && !self.preferences.pause_on_quick_access;
         let (heading, subtitle) = match (playing, game) {
-            (true, Some(game)) => (game.title.clone(), "Game paused"),
+            (true, Some(game)) => (game.title.clone(), if game_running { "Game running" } else { "Game paused" }),
             (true, None) => ("Eden".into(), "Paused"),
             _ => ("Eden Deck".into(), "Nothing is running"),
         };
@@ -892,8 +1114,8 @@ impl App {
         let play = if self.is_playing(path) { "Resume" } else { "Play" };
         let screen = ui::Screen::Dialog {
             title,
-            lines: vec![file, help.into()],
-            buttons: [play, toggle, "Cancel"].map(String::from).to_vec(),
+            lines: vec![file, help.into(), "Add to Steam to launch this game directly.".into()],
+            buttons: [play, toggle, "Add to Steam", "Cancel"].map(String::from).to_vec(),
             selected: *selected,
         };
         (screen, None, vec![("A", "Select"), ("B", "Back")])
@@ -977,17 +1199,32 @@ fn index_of(key: &str) -> usize {
 }
 
 fn main() -> Result<(), String> {
+    let launch_game = steam_shortcut::launch_game_arg()?;
     // Without this SDL ignores the controller while Eden has focus.
     sdl2::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
     let sdl = sdl2::init()?;
     let video = sdl.video()?;
+    let audio = sdl.audio().ok();
     let controllers = sdl.game_controller()?;
     let mut events = sdl.event_pump()?;
     let mut painter = ui::Painter::new();
     let mut pads: Vec<GameController> = Vec::new();
     let mut active = None;
     let mut input = Input::default();
-    let mut app = App::new();
+    let mut app = App::new(audio);
+    let launch_game = launch_game.or_else(|| {
+        app.preferences
+            .launch_last_game
+            .then(|| app.recent.iter().find(|path| path.is_file()).cloned())
+            .flatten()
+    });
+    if let Some(game) = launch_game {
+        if game.is_file() {
+            app.launch(Some(game));
+        } else {
+            app.message = Some(format!("The Steam shortcut's game file is missing: {}", game.display()));
+        }
+    }
     let mut canvas: Option<Canvas<Window>> = None;
     let mut drawn: Option<ui::View> = None;
     let mut animating = false;

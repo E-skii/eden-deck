@@ -88,6 +88,31 @@ impl Setting {
         self.key
     }
 
+    pub fn help(&self) -> &'static str {
+        match self.key {
+            "speed_limit" => "Set game speed relative to normal. Higher limits can make gameplay unstable.",
+            "volume" => "Change Eden's game audio volume. This is separate from Eden Deck's interface sounds.",
+            FSR_MODE => "Choose FSR scaling. Native uses 1x; Quality and Performance render at lower resolutions.",
+            "resolution_setup" => "Set the game's render resolution. Lower values may improve performance but look softer.",
+            "scaling_filter" => "Choose how Eden scales the image. FSR is a sharper upscaling filter.",
+            "fsr_sharpening_slider" => "Adjust FSR edge sharpness. Strong sharpening can create halos or artifacts.",
+            "anti_aliasing" => "Reduce jagged edges. Enabling a filter may reduce performance.",
+            "use_docked_mode" => "Choose Eden's Handheld or Docked profile. Docked may use more system resources.",
+            "use_vsync" => "Synchronize frames to the display to reduce tearing; disabling it may lower latency.",
+            "gpu_accuracy" => "Accurate favors compatibility. Fast can improve performance but may cause rendering issues.",
+            "use_asynchronous_shaders" => "Compile shaders in the background to reduce pauses; some games may show temporary glitches.",
+            "vram_usage_mode" => "Aggressive uses more GPU memory and may improve performance, but leaves less VRAM available.",
+            "multiplier" => "Choose frame-generation multiplier. LSFG setup and Lossless Scaling are required; latency may increase.",
+            "flow_scale" => "Adjust frame-generation flow detail. Higher values use more GPU resources.",
+            "player_0_type" => "Choose how Eden maps this controller to a virtual controller type.",
+            FACE_BUTTONS => "Choose whether button labels follow physical pad positions or the Nintendo layout.",
+            "player_0_vibration_enabled" => "Turn controller vibration on or off for player one.",
+            "player_0_vibration_strength" => "Set vibration intensity for player one. Higher values use stronger rumble.",
+            "motion_enabled" => "Enable or disable motion controls for player one.",
+            _ => "Use left/right or the arrows to change this setting. Eden saves the choice automatically.",
+        }
+    }
+
     pub fn section(&self) -> &'static str {
         self.section
     }

@@ -44,6 +44,8 @@ pub struct Tile {
     pub icon: Icon,
     /// Set for a full-width line that leads to another page, saying what is there.
     pub detail: Option<String>,
+    /// Explanation for the selected tile, shown in the panel's left area.
+    pub help: &'static str,
     pub warning: bool,
 }
 
@@ -51,6 +53,8 @@ pub struct Tile {
 pub struct Row {
     pub label: String,
     pub value: String,
+    /// Explanation for the selected setting, shown in the panel's left area.
+    pub help: &'static str,
     /// Position among the choices: (index, count).
     pub position: Option<(usize, usize)>,
     pub changed: bool,
@@ -61,7 +65,14 @@ pub enum Panel {
     /// Buttons and links: the main page and game tools. `back` is set on pages under the main one.
     Tiles { title: &'static str, back: bool, rows: Vec<Vec<Tile>>, selected: usize },
     /// A page of settings, scrolling if there are many.
-    List { title: &'static str, rows: Vec<Row>, apply: Option<String>, selected: usize, warning: bool },
+    List {
+        title: &'static str,
+        rows: Vec<Row>,
+        apply: Option<String>,
+        apply_help: Option<&'static str>,
+        selected: usize,
+        warning: bool,
+    },
 }
 
 #[derive(PartialEq, Clone)]
@@ -189,6 +200,42 @@ fn placeholder(title: &str) -> (Color, Color) {
 fn focus_ring(f: &mut Frame, r: Rect, radius: f32) {
     f.glow(r.grow(4.0), radius + 4.0, 22.0, ACCENT.alpha(0.75));
     f.ring(r.grow(6.0), radius + 6.0, 3.5, ACCENT_2.mix(TEXT, 0.35));
+}
+
+fn draw_tooltip(frame: &mut Frame, fonts: &mut Fonts, text: &str) {
+    let card = Rect::new(56.0, 590.0, 520.0, 96.0);
+    frame.fill(card, 18.0, PANEL.alpha(0.9));
+    frame.ring(card, 18.0, 1.0, EDGE);
+    frame.text(fonts, "SETTING HELP", 76.0, 601.0, 12.0, Weight::Bold, ACCENT_2, 476.0);
+    for (line, text) in wrap_tooltip(fonts, text, 15.0, 476.0).iter().take(3).enumerate() {
+        frame.text(fonts, text, 76.0, 623.0 + line as f32 * 18.0, 15.0, Weight::Regular, TEXT, 476.0);
+    }
+}
+
+fn wrap_tooltip(fonts: &mut Fonts, text: &str, size: f32, width: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() { word.to_string() } else { format!("{current} {word}") };
+        if !current.is_empty() && Frame::measure(fonts, &candidate, size, Weight::Regular) > width {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.len() > 3 {
+        lines.truncate(3);
+        let last = lines.last_mut().expect("three tooltip lines");
+        while !last.is_empty() && Frame::measure(fonts, &format!("{last}…"), size, Weight::Regular) > width {
+            last.pop();
+        }
+        last.push('…');
+    }
+    lines
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -453,6 +500,13 @@ impl Painter {
         self.art.cover(f, fonts, (heading, art), cover, 24.0);
         f.text(fonts, heading, 56.0, 508.0, 36.0, Weight::Bold, TEXT, 530.0);
         f.text(fonts, subtitle, 56.0, 558.0, 18.0, Weight::Medium, MUTED, 530.0);
+        let help = match panel {
+            Panel::Tiles { rows, selected, .. } => rows.iter().flatten().nth(*selected).map(|tile| tile.help),
+            Panel::List { rows, apply_help, selected, .. } => rows.get(*selected).map(|row| row.help).or(*apply_help),
+        };
+        if let Some(help) = help {
+            draw_tooltip(f, fonts, help);
+        }
 
         let sheet = Rect::new(640.0 + offset, -30.0, 690.0, 860.0);
         f.glow(sheet, 30.0, 50.0, Color(0, 0, 0, 160));
@@ -528,7 +582,7 @@ impl Painter {
                     focus_ring(f, Rect { x: r.x + offset, ..r }, 18.0);
                 }
             }
-            Panel::List { title, rows, apply, selected, warning } => {
+            Panel::List { title, rows, apply, selected, warning, .. } => {
                 const VISIBLE: usize = 8;
                 // Scroll only when the highlight leaves the view, so a pointer does not drag it.
                 if self.motion.first.1 != *title {

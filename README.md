@@ -6,7 +6,8 @@ Opening the app shows a console-style home screen: a row of games (recent first)
 **All games**, **Open Eden**, **Rescan**, **Update** and **Exit**, and a **Settings** button in the corner
 (or press **Y**). Press **A** to play. In game, **Select + Start** pauses and slides in Quick
 Access: the main controls, then pages for **Performance**, **Game tools**, **Controller** and
-**Settings** (**B** goes back). **Home** there returns to your games with the current one still paused.
+**Eden Deck settings** (**B** goes back). **Home** there returns to your games with the current one still paused.
+Highlight or hover a setting to see its function and usage in the left-side help card.
 
 The interface is drawn in software and uses the Inter typeface (see `assets/FONT-LICENSE.txt`).
 
@@ -16,12 +17,20 @@ official eShop icon, downloaded automatically. Downloads are matched by title ID
 exact game name, using the community [titledb](https://github.com/blawar/titledb) list (about 26 MB
 the first time). Matching happens on the Deck. Games without art show their initial.
 
-Press **Start** on a game to manage it. **Hide from home** takes it off the home screen and Quick
-Access without deleting anything; it stays in **All games**, where **Start** can show it again.
+Press **Start** on a game to manage it. **Add to Steam** creates a game-specific shortcut that
+launches Eden Deck with that game. The shortcut keeps Eden Deck running behind Eden, so **Select +
+Start** still opens Quick Access. Steam must be running to add the shortcut; Gaming Mode already
+meets this requirement.
+
+**Hide from home** takes a game off the home screen and Quick Access without deleting anything; it
+stays in **All games**, where **Start** can show it again.
 
 - **Quick Access:** resume, home, quit and volume up front; screenshot, dock/undock, filter, GPU
   mode, speed limit, frame generation and restart under **Game tools**.
-- **Settings:** speed limit, volume, where Eden is and frame generation setup.
+- **Eden Deck settings:** UI sounds and volume, audio output setup and test tone, launching the last
+  game on startup, pausing in Quick Access, Steam shortcut artwork, Eden's AppImage and frame-generation
+  setup. **Eden emulator settings** is a separate option at the bottom.
+- Highlight or hover any setting to see an explanation in the left-side help card.
 - **Performance:** every video setting: FSR super resolution (one setting for FSR 1 upscaling:
   **Native** 1x, **Quality** 0.75x, **Performance** 0.5x), resolution, scaling filter, FSR sharpness,
   anti-aliasing, console mode, V-Sync, GPU accuracy, async shaders, VRAM usage and frame generation.
@@ -41,8 +50,9 @@ Access without deleting anything; it stays in **All games**, where **Start** can
   remapping of single buttons is done in Eden. Players 2 and up are not changed.
 
 Quick Access sends Eden's **default** keyboard shortcuts, so rebinding them in Eden breaks those
-tiles. Settings are written to `~/.config/eden/qt-config.ini`; the original is kept beside it as
-`qt-config.ini.eden-deck.bak`. A game's own per-game settings in Eden take priority.
+tiles. Eden emulator settings are written to `~/.config/eden/qt-config.ini`; the original is kept
+beside it as `qt-config.ini.eden-deck.bak`. Eden Deck's own preferences are stored separately in
+`~/.config/eden-deck/preferences.toml`. A game's own per-game settings in Eden take priority.
 
 ## Install on Steam Deck
 
