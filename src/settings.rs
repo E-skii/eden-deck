@@ -1,7 +1,7 @@
 //! Reads and edits the handful of Eden settings shown on the dashboard.
 //! Eden stores each one as `key\default=false` plus `key=value` inside a `[Section]`.
 
-use std::{fs, io, path::Path};
+use std::{fs, io, path::{Path, PathBuf}};
 
 pub struct Setting {
     pub label: &'static str,
@@ -108,20 +108,93 @@ impl Setting {
     }
 }
 
-/// Applies `changes` (setting index, value) to the file, keeping a one-time backup of the original.
+/// Applies `changes` (setting index, value) to the file.
 pub fn save(path: &Path, changes: &[(usize, &str)]) -> io::Result<()> {
+    edit(path, |ini| changes.iter().fold(ini.to_string(), |ini, &(i, value)| SETTINGS[i].write(&ini, value)))
+}
+
+/// Tells Eden about folders of games, and folders to load updates and DLC from.
+pub fn register_folders(path: &Path, games: &[PathBuf], content: &[PathBuf]) -> io::Result<()> {
+    edit(path, |ini| {
+        let ini = add_folders(ini, "gamedirs", games);
+        add_folders(&ini, "external_content_dirs", content)
+    })
+}
+
+/// Rewrites Eden's file if `change` alters it, keeping a one-time backup of the original.
+fn edit(path: &Path, change: impl FnOnce(&str) -> String) -> io::Result<()> {
     let path = fs::canonicalize(path)?; // edit the target if the file is a symlink
-    let mut ini = fs::read_to_string(&path)?;
+    let ini = fs::read_to_string(&path)?;
+    let changed = change(&ini);
+    if changed == ini {
+        return Ok(());
+    }
     let backup = path.with_extension("ini.eden-deck.bak");
     if !backup.exists() {
         fs::copy(&path, backup)?;
     }
-    for &(index, value) in changes {
-        ini = SETTINGS[index].write(&ini, value);
-    }
     let temporary = path.with_extension("ini.eden-deck.tmp");
-    fs::write(&temporary, ini)?;
+    fs::write(&temporary, changed)?;
     fs::rename(temporary, path)
+}
+
+/// Appends any missing folders to one of the lists Eden keeps in its `[UI]` section,
+/// stored as `Paths\\<list>\\size` plus numbered entries.
+fn add_folders(ini: &str, list: &str, folders: &[PathBuf]) -> String {
+    let prefix = format!("Paths\\{list}\\");
+    let size_key = format!("{prefix}size=");
+    let mut in_section = false;
+    let (mut size, mut known) = (0usize, Vec::new());
+    for line in ini.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_section = line == "[UI]";
+        } else if let (true, Some(entry)) = (in_section, line.strip_prefix(&prefix)) {
+            if let Some(value) = entry.strip_prefix("size=") {
+                size = value.parse().unwrap_or(0);
+            } else if let Some((number, value)) = entry.split_once("\\path=") {
+                if number.parse::<usize>().is_ok() {
+                    known.push(PathBuf::from(value.trim_matches('"')));
+                }
+            }
+        }
+    }
+    let mut new: Vec<String> = folders
+        .iter()
+        .filter(|f| !known.iter().any(|k| k == *f))
+        .filter_map(|f| f.to_str())
+        .map(String::from)
+        .collect();
+    if new.is_empty() {
+        return ini.to_string();
+    }
+    // Eden only adds its built-in entries to an empty list, so keep them.
+    if list == "gamedirs" && size == 0 {
+        new.splice(0..0, ["SDMC", "UserNAND", "SysNAND"].map(String::from));
+    }
+    let mut added = vec![format!("{size_key}{}", size + new.len())];
+    for (i, folder) in new.iter().enumerate() {
+        added.push(format!("{prefix}{}\\path={folder}", size + i + 1));
+    }
+
+    let mut lines = Vec::new();
+    let (mut in_section, mut done) = (false, false);
+    for line in ini.lines() {
+        if line.trim().starts_with('[') {
+            in_section = line.trim() == "[UI]";
+            lines.push(line.to_string());
+            if in_section && !done {
+                lines.append(&mut added);
+                done = true;
+            }
+        } else if !(in_section && line.trim().starts_with(&size_key)) {
+            lines.push(line.to_string());
+        }
+    }
+    if !done {
+        lines.push("[UI]".into());
+        lines.append(&mut added);
+    }
+    lines.join("\n") + "\n"
 }
 
 #[cfg(test)]
@@ -149,6 +222,17 @@ mod tests {
         assert_eq!(changed.matches("resolution_setup=").count(), 1);
         let added = find("use_docked_mode").write(INI, "0");
         assert_eq!(find("use_docked_mode").read(&added), "0");
+    }
+
+    #[test]
+    fn adds_folders_once_and_keeps_eden_entries() {
+        let ini = "[UI]\nPaths\\gamedirs\\size=1\nPaths\\gamedirs\\1\\path=/a/\ntheme=dark\n";
+        let changed = add_folders(ini, "gamedirs", &["/a".into(), "/b".into()]);
+        assert!(changed.contains("size=2\n") && changed.contains("\\2\\path=/b\n") && changed.contains("theme=dark"));
+        assert_eq!(changed.matches("size=").count(), 1);
+        assert_eq!(add_folders(&changed, "gamedirs", &["/b".into()]), changed);
+        let fresh = add_folders("", "gamedirs", &["/b".into()]);
+        assert!(fresh.contains("\\1\\path=SDMC") && fresh.contains("\\4\\path=/b") && fresh.contains("size=4"));
     }
 
     #[test]

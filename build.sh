@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
-# Builds the Eden Deck AppImage on a Steam Deck and copies it to ~/Applications.
+# Updates the code, builds the Eden Deck AppImage and replaces the one in ~/Applications.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
+
+# Fetch the latest code first, then start over so a newer build.sh is the one that runs.
+if [[ -z ${EDEN_DECK_BOX:-} && -z ${EDEN_DECK_UPDATED:-} && -d .git ]]; then
+    # An earlier version of this script changed this file's permissions, which can block updates.
+    git checkout --quiet -- packaging/eden-deck.desktop
+    git pull --ff-only || echo "Could not get updates. Building the code you already have." >&2
+    EDEN_DECK_UPDATED=1 exec bash "$PWD/build.sh"
+fi
 
 # On SteamOS itself: hop into an Ubuntu container, so the system is left alone.
 if [[ -z ${EDEN_DECK_BOX:-} ]]; then
@@ -21,16 +29,28 @@ cargo build --release --locked
 curl -fL -o linuxdeploy.AppImage \
     https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
 chmod +x linuxdeploy.AppImage
+# Clear out the previous build. A folder with the output's name is kept, but moved aside.
 rm -rf AppDir
-# appimagetool rejects a desktop file that only its owner can execute.
-chmod 755 packaging/eden-deck.desktop
+if [[ -d eden-deck-x86_64.AppImage ]]; then
+    mv eden-deck-x86_64.AppImage "old-output-$(date +%s)"
+fi
+rm -f eden-deck-x86_64.AppImage
+# appimagetool rejects a desktop file that only its owner can execute, so fix up a copy.
+install -m 755 packaging/eden-deck.desktop target/eden-deck.desktop
 APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT=eden-deck-x86_64.AppImage ./linuxdeploy.AppImage \
     --appdir AppDir \
     --executable target/release/eden-deck \
-    --desktop-file packaging/eden-deck.desktop \
+    --desktop-file target/eden-deck.desktop \
     --icon-file packaging/eden-deck.png \
     --output appimage
 
+# Swap the new file in with one rename, so a half-copied app is never left behind.
+target="$HOME/Applications/eden-deck-x86_64.AppImage"
 mkdir -p "$HOME/Applications"
-install -m 755 eden-deck-x86_64.AppImage "$HOME/Applications/"
-echo "Done: $HOME/Applications/eden-deck-x86_64.AppImage"
+if [[ -d $target ]]; then
+    echo "$target is a folder. Rename it, then run this again." >&2
+    exit 1
+fi
+install -m 755 eden-deck-x86_64.AppImage "$target.new"
+mv -f "$target.new" "$target"
+echo "Done: $target"

@@ -31,6 +31,18 @@ tiles. Settings are written to `~/.config/eden/qt-config.ini`; the original is k
 4. In Desktop Mode, use Steam > Add a Non-Steam Game, then run it from Gaming Mode.
    Choose a gamepad controller layout.
 
+## Finding games, updates and DLC
+
+Eden Deck searches `Emulation/roms/switch` and `Games/switch`, then the rest of your home folder and
+SD cards for `.nsp` and `.xci` files, loose or in folders (hidden and Steam folders are skipped).
+Only games appear in the list. Updates and DLC are told apart by title ID, from the file name or the
+ticket inside the NSP.
+
+Their folders are added to Eden's settings (with a backup), so Eden lists your games and loads
+updates and DLC without installing them. This happens while Eden is closed. Run Eden once first so
+its settings file exists. Updates or DLC lying loose directly in your home folder or on a card's top
+level are not loaded: put them in a folder.
+
 ## Finding Eden
 
 Eden Deck uses the AppImage you chose, or looks for `Eden*.AppImage` in `~/Applications`, then
@@ -57,6 +69,9 @@ cargo run --release
 
 Pushing this folder to GitHub as its own repository builds the AppImage
 (Actions > latest run > `eden-deck-appimage`).
+
+On a Steam Deck, `bash build.sh` gets the latest code, builds it in a Distrobox container and replaces
+`~/Applications/eden-deck-x86_64.AppImage`.
 
 ## Controls
 

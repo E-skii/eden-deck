@@ -6,6 +6,8 @@ mod gfx;
 mod home;
 mod hotkeys;
 mod input;
+mod library;
+mod nsp;
 mod picker;
 mod process;
 mod settings;
@@ -49,6 +51,8 @@ const SETUP_BUTTONS: [&str; 3] = ["Find Eden", "Check again", "Not now"];
 
 struct App {
     games: Vec<Game>,
+    /// Updates, DLC and folders found by the last search.
+    found: library::Library,
     recent: Vec<PathBuf>,
     config: Config,
     eden: Option<Eden>,
@@ -78,8 +82,10 @@ impl App {
         };
         // Look in the usual places before asking.
         let screen = if config.find_eden().is_some() { Screen::Home } else { Screen::Setup };
-        Self {
-            games: config.scan_games(),
+        let mut found = config.scan_games();
+        let mut app = Self {
+            games: std::mem::take(&mut found.games),
+            found,
             recent: config::load_recent(),
             config,
             eden: None,
@@ -95,6 +101,19 @@ impl App {
             confirm: None,
             hotkey: None,
             message,
+        };
+        app.setup_eden();
+        app
+    }
+
+    /// Points Eden at what was found. Only while it is closed, as it rewrites its file on exit.
+    fn setup_eden(&mut self) {
+        let path = self.config.eden_config_path();
+        if self.eden.is_some() || !path.is_file() {
+            return;
+        }
+        if let Err(error) = settings::register_folders(&path, &self.found.game_folders, &self.found.content_folders) {
+            self.message = Some(format!("Could not add your game folders to Eden: {error}"));
         }
     }
 
@@ -164,6 +183,7 @@ impl App {
 
     fn launch(&mut self, game: Option<PathBuf>) {
         self.save_pending();
+        self.setup_eden();
         let Some(program) = self.config.find_eden() else {
             self.screen = Screen::Setup;
             self.setup_button = 0;
@@ -328,10 +348,13 @@ impl App {
     }
 
     fn rescan(&mut self) {
-        self.games = self.config.scan_games();
+        self.found = self.config.scan_games();
+        self.games = std::mem::take(&mut self.found.games);
         self.home = Home::default();
         self.go_home();
-        self.message = Some(format!("Found {} games", self.games.len()));
+        let (games, updates, dlc) = (self.games.len(), self.found.updates, self.found.dlc);
+        self.message = Some(format!("Found: {games} games, {updates} updates, {dlc} DLC"));
+        self.setup_eden();
     }
 
     fn handle_dashboard(&mut self, action: Action) -> bool {

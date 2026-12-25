@@ -1,10 +1,8 @@
 //! Settings, Eden discovery and game scanning.
 
+use crate::library::{self, Library};
 use serde::Deserialize;
 use std::{env, fs, os::unix::fs::PermissionsExt, path::{Path, PathBuf}};
-
-const GAME_EXTENSIONS: [&str; 4] = ["nsp", "xci", "nca", "nro"];
-const MAX_DEPTH: usize = 3;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -92,23 +90,15 @@ impl Config {
         Ok(())
     }
 
-    pub fn scan_games(&self) -> Vec<Game> {
-        let mut dirs: Vec<PathBuf> = self.game_dirs.iter().map(|d| expand(d)).collect();
-        dirs.push(home().join("Emulation/roms/switch"));
-        dirs.push(home().join("Games/switch"));
-        // SD cards mount at /run/media/<label> or /run/media/<user>/<label>.
-        for first in subdirs(Path::new("/run/media")) {
-            for card in subdirs(&first).into_iter().chain([first.clone()]) {
-                dirs.push(card.join("Emulation/roms/switch"));
-            }
-        }
-        let mut games = Vec::new();
-        for dir in dirs {
-            scan_dir(&dir, 0, &mut games);
-        }
-        games.sort_by(|a, b| (a.title.to_lowercase(), &a.path).cmp(&(b.title.to_lowercase(), &b.path)));
-        games.dedup_by(|a, b| a.path == b.path);
-        games
+    /// Looks in the usual game folders first, then across home and any SD cards.
+    pub fn scan_games(&self) -> Library {
+        let mut preferred: Vec<PathBuf> = self.game_dirs.iter().map(|d| expand(d)).collect();
+        preferred.push(home().join("Emulation/roms/switch"));
+        preferred.push(home().join("Games/switch"));
+        let cards = sd_cards();
+        preferred.extend(cards.iter().map(|card| card.join("Emulation/roms/switch")));
+        let broad: Vec<PathBuf> = [home()].into_iter().chain(cards).collect();
+        library::search(&preferred, &broad)
     }
 }
 
@@ -139,20 +129,6 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
 }
 
-fn scan_dir(dir: &Path, depth: usize, games: &mut Vec<Game>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for path in entries.flatten().map(|e| e.path()) {
-        if path.is_dir() {
-            if depth < MAX_DEPTH {
-                scan_dir(&path, depth + 1, games);
-            }
-        } else if let Some(title) = game_title(&path) {
-            let art = find_art(&path);
-            games.push(Game { title, path, art });
-        }
-    }
-}
-
 /// An image next to the game, one in `covers/`, or the icon Eden cached for its title ID.
 pub fn find_art(game: &Path) -> Option<PathBuf> {
     let stem = game.file_stem()?.to_string_lossy();
@@ -170,7 +146,7 @@ pub fn find_art(game: &Path) -> Option<PathBuf> {
 }
 
 /// The 16-digit ID in names such as `Game [0100000000010000][v0]`.
-fn title_id(stem: &str) -> Option<String> {
+pub fn title_id(stem: &str) -> Option<String> {
     stem.split('[')
         .filter_map(|part| part.split_once(']').map(|(tag, _)| tag))
         .find(|tag| tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -222,17 +198,8 @@ fn with_eden(config: &str, eden: &str) -> String {
     lines.join("\n") + "\n"
 }
 
-/// Display title for a launchable game file, or `None` for anything else (including updates and DLC).
-fn game_title(path: &Path) -> Option<String> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !GAME_EXTENSIONS.contains(&extension.as_str()) {
-        return None;
-    }
-    let stem = path.file_stem()?.to_string_lossy().into_owned();
-    let lower = stem.to_ascii_lowercase();
-    if ["[upd]", "[update]", "[dlc]"].iter().any(|tag| lower.contains(tag)) {
-        return None;
-    }
+/// The file name without its `[tags]`.
+pub fn game_title(stem: &str) -> String {
     let mut depth = 0u32;
     let title: String = stem
         .chars()
@@ -243,7 +210,7 @@ fn game_title(path: &Path) -> Option<String> {
         })
         .collect();
     let title = title.trim();
-    Some(if title.is_empty() { stem.clone() } else { title.to_string() })
+    if title.is_empty() { stem.to_string() } else { title.to_string() }
 }
 
 #[cfg(test)]
@@ -251,10 +218,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn titles_drop_tags_and_skip_non_games() {
-        assert_eq!(game_title(Path::new("Cool Game [0100ABC][v0].nsp")).as_deref(), Some("Cool Game"));
-        assert_eq!(game_title(Path::new("Cool Game [UPD][v1].nsp")), None);
-        assert_eq!(game_title(Path::new("notes.txt")), None);
+    fn titles_drop_tags() {
+        assert_eq!(game_title("Cool Game [0100ABC][v0]"), "Cool Game");
+        assert_eq!(game_title("[only tags]"), "[only tags]");
     }
 
     #[test]
