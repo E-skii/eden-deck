@@ -46,6 +46,8 @@ pub struct Tile {
     pub detail: Option<String>,
     /// Explanation for the selected tile, shown in the panel's left area.
     pub help: &'static str,
+    /// Whether it needs a restart, shown under the explanation. Empty if it changes nothing.
+    pub applies: &'static str,
     pub warning: bool,
 }
 
@@ -204,13 +206,16 @@ fn focus_ring(f: &mut Frame, r: Rect, radius: f32) {
     f.ring(r.grow(6.0), radius + 6.0, 3.5, ACCENT_2.mix(TEXT, 0.35));
 }
 
-fn draw_tooltip(frame: &mut Frame, fonts: &mut Fonts, text: &str) {
-    let card = Rect::new(56.0, 590.0, 520.0, 96.0);
+fn draw_tooltip(frame: &mut Frame, fonts: &mut Fonts, text: &str, applies: &str) {
+    let card = Rect::new(56.0, 590.0, 520.0, if applies.is_empty() { 96.0 } else { 118.0 });
     frame.fill(card, 18.0, PANEL.alpha(0.9));
     frame.ring(card, 18.0, 1.0, EDGE);
     frame.text(fonts, "SETTING HELP", 76.0, 601.0, 12.0, Weight::Bold, ACCENT_2, 476.0);
     for (line, text) in wrap_tooltip(fonts, text, 15.0, 476.0).iter().take(3).enumerate() {
         frame.text(fonts, text, 76.0, 623.0 + line as f32 * 18.0, 15.0, Weight::Regular, TEXT, 476.0);
+    }
+    if !applies.is_empty() {
+        frame.text(fonts, applies, 76.0, 682.0, 14.0, Weight::Bold, ACCENT_2, 476.0);
     }
 }
 
@@ -503,11 +508,11 @@ impl Painter {
         f.text(fonts, heading, 56.0, 508.0, 36.0, Weight::Bold, TEXT, 530.0);
         f.text(fonts, subtitle, 56.0, 558.0, 18.0, Weight::Medium, MUTED, 530.0);
         let help = match panel {
-            Panel::Tiles { rows, selected, .. } => rows.iter().flatten().nth(*selected).map(|tile| tile.help),
-            Panel::List { rows, apply_help, selected, .. } => rows.get(*selected).map(|row| row.help).or(*apply_help),
+            Panel::Tiles { rows, selected, .. } => rows.iter().flatten().nth(*selected).map(|tile| (tile.help, tile.applies)),
+            Panel::List { rows, apply_help, selected, .. } => rows.get(*selected).map(|row| (row.help, row.applies)).or(apply_help.map(|help| (help, ""))),
         };
-        if let Some(help) = help {
-            draw_tooltip(f, fonts, help);
+        if let Some((help, applies)) = help {
+            draw_tooltip(f, fonts, help, applies);
         }
 
         let sheet = Rect::new(640.0 + offset, -30.0, 690.0, 860.0);

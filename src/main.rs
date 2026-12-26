@@ -949,7 +949,18 @@ impl App {
             Tile::FrameGen => format!("{label} off"),
             _ => label.into(),
         };
-        ui::Tile { label, icon, detail: detail.map(String::from), help, warning: false }
+        let applies = match tile {
+            Tile::Live(_) => "No restart needed",
+            Tile::FrameGen => "No restart needed, except once on first use",
+            Tile::Restart => "Restarts the game",
+            Tile::Page(Tab::Performance) => "Needs a game restart, except frame generation",
+            Tile::Page(Tab::Controller | Tab::EdenSettings) => "Changes need a game restart",
+            Tile::Page(Tab::Tools) => "Only Restart game restarts anything",
+            Tile::Page(Tab::Settings) => "Each setting says when it applies",
+            Tile::Page(Tab::AudioSetup) => "No restart needed",
+            _ => "",
+        };
+        ui::Tile { label, icon, detail: detail.map(String::from), help, applies, warning: false }
     }
 
     fn panel_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {
@@ -999,7 +1010,7 @@ impl App {
                 let eden = self.config.find_eden();
                 let name = eden.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
                 rows.push(ui::Row {
-                    label: "Eden AppImage".into(), applies: "",
+                    label: "Eden AppImage".into(), applies: "Next game launch",
                     value: name.unwrap_or_else(|| "Not found".into()),
                     help: "Select this row to browse for Eden's AppImage. Eden must be installed separately.",
                     position: None,
@@ -1040,7 +1051,7 @@ impl App {
                 let position = selected_output.map(|i| (i, outputs.len()));
                 let rows = vec![
                     ui::Row {
-                        label: "Audio output".into(), applies: "",
+                        label: "Audio output".into(), applies: "Applies now",
                         value: output_label,
                         help: "Choose the device for Eden Deck's interface sounds. Use left/right or the arrows to switch.",
                         position,
@@ -1078,7 +1089,7 @@ impl App {
                         let known = !self.ini.is_empty();
                         ui::Row {
                             label: s.label.into(),
-                            applies: if framegen::is_frame_gen(s) { "Applies now" } else { "Needs game restart" },
+                            applies: if framegen::is_frame_gen(s) { "Applies now (restart on first use)" } else { "Needs game restart" },
                             value: if known { s.shown(self.value(i)) } else { "-".into() },
                             help: s.help(),
                             position: if known { s.position(self.value(i)) } else { None },
