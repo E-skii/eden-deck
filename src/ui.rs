@@ -207,15 +207,16 @@ fn focus_ring(f: &mut Frame, r: Rect, radius: f32) {
 }
 
 fn draw_tooltip(frame: &mut Frame, fonts: &mut Fonts, text: &str, applies: &str) {
-    let card = Rect::new(56.0, 590.0, 520.0, if applies.is_empty() { 96.0 } else { 118.0 });
+    let card = Rect::new(56.0, 590.0, 520.0, 96.0);
     frame.fill(card, 18.0, PANEL.alpha(0.9));
     frame.ring(card, 18.0, 1.0, EDGE);
     frame.text(fonts, "SETTING HELP", 76.0, 601.0, 12.0, Weight::Bold, ACCENT_2, 476.0);
     for (line, text) in wrap_tooltip(fonts, text, 15.0, 476.0).iter().take(3).enumerate() {
         frame.text(fonts, text, 76.0, 623.0 + line as f32 * 18.0, 15.0, Weight::Regular, TEXT, 476.0);
     }
+    // Beside the heading, so the messages shown below the card never cover it.
     if !applies.is_empty() {
-        frame.text(fonts, applies, 76.0, 682.0, 14.0, Weight::Bold, ACCENT_2, 476.0);
+        frame.text(fonts, applies, 180.0, 601.0, 12.0, Weight::Bold, TEXT, 372.0);
     }
 }
 

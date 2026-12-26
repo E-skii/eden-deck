@@ -118,7 +118,7 @@ pub fn status() -> Status {
     }
 }
 
-fn run(program: &str, args: &[&std::ffi::OsStr]) -> bool {
+pub fn run(program: &str, args: &[&std::ffi::OsStr]) -> bool {
     // Steam's library path can break the system's tools.
     Command::new(program).env_remove("LD_LIBRARY_PATH").args(args).status().is_ok_and(|s| s.success())
 }

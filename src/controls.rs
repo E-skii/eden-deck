@@ -10,6 +10,8 @@ use std::{env, fs, io, path::{Path, PathBuf}, process::Command};
 #[derive(Clone, PartialEq, Debug)]
 pub struct Pad {
     pub name: String,
+    /// SDL's number for the open controller.
+    pub instance: u32,
     /// The controller ID as Eden writes it.
     pub guid: String,
     pub port: usize,
@@ -78,6 +80,9 @@ impl Setup {
     }
 }
 
+/// Eden's name for the motion server on this machine (127.0.0.1:26760).
+const SERVER_MOTION: &str = "engine:cemuhookudp,guid:0000000000000000000000007f000001,port:26760,pad:0,motion:0";
+
 /// Eden's spelling of an SDL controller ID: hex, with the checksum of the name cleared.
 pub fn eden_guid(mut guid: [u8; 16]) -> String {
     guid[2] = 0;
@@ -86,7 +91,7 @@ pub fn eden_guid(mut guid: [u8; 16]) -> String {
 }
 
 /// Returns `ini` with player 1 set up as `setup` asks.
-fn apply(ini: &str, setup: &Setup, profile: &str, pad: Option<&Pad>) -> String {
+fn apply(ini: &str, setup: &Setup, profile: &str, pad: Option<&Pad>, server: bool) -> String {
     let lines: Vec<(String, String)> = match (setup, pad) {
         (Setup::Profile(_), _) => profile
             .lines()
@@ -106,7 +111,7 @@ fn apply(ini: &str, setup: &Setup, profile: &str, pad: Option<&Pad>) -> String {
                 lines.push(("player_0_connected\\default".into(), "false".into()));
                 lines.push(("player_0_connected".into(), "true".into()));
             }
-            lines.extend(motion_lines(ini, pad));
+            lines.extend(motion_lines(ini, pad, server));
             lines
         }
         _ => return ini.to_string(),
@@ -129,9 +134,13 @@ fn binding(key: &str, value: &str) -> [(String, String); 2] {
 }
 
 /// Motion bindings that need changing. A motion server (cemuhook) chosen in Eden is kept.
-fn motion_lines(ini: &str, pad: &Pad) -> Vec<(String, String)> {
-    let Some((port, guid)) = &pad.motion else { return Vec::new() };
-    let wanted = format!("engine:sdl,motion:0,port:{port},guid:{guid}");
+fn motion_lines(ini: &str, pad: &Pad, server: bool) -> Vec<(String, String)> {
+    let wanted = match &pad.motion {
+        // A gyro in the controller being held comes first.
+        Some((port, guid)) if !server || *guid == pad.guid => format!("engine:sdl,motion:0,port:{port},guid:{guid}"),
+        _ if server => SERVER_MOTION.to_string(),
+        _ => return Vec::new(),
+    };
     ["motionleft", "motionright"]
         .into_iter()
         .filter(|key| {
@@ -173,6 +182,20 @@ fn without_deck(list: &str) -> String {
         .join(",")
 }
 
+/// What player 1's motion is bound to in Eden's file.
+pub fn motion_source(ini: &str) -> &'static str {
+    let binding = settings::raw(ini, "Controls", "player_0_motionleft").unwrap_or_default();
+    if binding.contains("engine:cemuhookudp") {
+        "Motion server"
+    } else if !binding.contains("engine:sdl") {
+        "Not set"
+    } else if binding.contains("de28000005120000") {
+        "Deck sensor"
+    } else {
+        "Controller"
+    }
+}
+
 /// Lets Eden open the Deck's controller for its gyro, next to Steam's virtual gamepad.
 pub fn reveal_motion(command: &mut Command) {
     let Ok(mut list) = env::var("SDL_GAMECONTROLLER_IGNORE_DEVICES") else { return };
@@ -186,12 +209,12 @@ pub fn reveal_motion(command: &mut Command) {
 }
 
 /// Prepares Eden's file before a game. Only call this while Eden is closed.
-pub fn prepare(eden_ini: &Path, setup: &Setup, pad: Option<&Pad>) -> io::Result<()> {
+pub fn prepare(eden_ini: &Path, setup: &Setup, pad: Option<&Pad>, server: bool) -> io::Result<()> {
     let profile = match setup {
         Setup::Profile(name) => fs::read_to_string(eden_ini.with_file_name("input").join(format!("{name}.ini")))?,
         _ => String::new(),
     };
-    settings::edit(eden_ini, |ini| apply(ini, setup, &profile, pad))
+    settings::edit(eden_ini, |ini| apply(ini, setup, &profile, pad, server))
 }
 
 /// Reads what Eden needs to know about an opened SDL controller.
@@ -279,7 +302,7 @@ pub fn describe(controller: &sdl2::controller::GameController, port: usize) -> O
     } else {
         None
     };
-    Some(Pad { name, guid, port, inputs, motion })
+    Some(Pad { name, instance: controller.instance_id(), guid, port, inputs, motion })
 }
 
 #[cfg(test)]
@@ -287,35 +310,44 @@ mod tests {
     use super::*;
 
     fn pad() -> Pad {
-        Pad { name: "Pad".into(), guid: "abc".into(), port: 0, inputs: vec![("button_a", "button:1".into()), ("button_b", "button:0".into())], motion: None }
+        Pad { name: "Pad".into(), instance: 0, guid: "abc".into(), port: 0, inputs: vec![("button_a", "button:1".into()), ("button_b", "button:0".into())], motion: None }
     }
 
     #[test]
     fn sets_up_a_new_controller_but_keeps_a_matching_one() {
         let old = "[Controls]\nplayer_0_button_a\\default=false\nplayer_0_button_a=\"engine:sdl,port:0,guid:old,button:0\"\nplayer_0_button_b=\"engine:sdl,port:0,guid:old,button:1\"\nother=1\n";
-        let new = apply(old, &Setup::Automatic, "", Some(&pad()));
+        let new = apply(old, &Setup::Automatic, "", Some(&pad()), false);
         assert!(!new.contains("guid:old") && new.contains("other=1\n") && new.contains("player_0_connected=true"));
         // The old setup had A and B swapped, so the new one does too.
         assert_eq!(settings::face_buttons(&new), "swapped");
-        assert_eq!(apply(&new, &Setup::Automatic, "", Some(&pad())), new);
-        assert_eq!(apply(old, &Setup::LeaveAlone, "", Some(&pad())), old);
-        assert_eq!(apply(old, &Setup::Automatic, "", None), old);
+        assert_eq!(apply(&new, &Setup::Automatic, "", Some(&pad()), false), new);
+        assert_eq!(apply(old, &Setup::LeaveAlone, "", Some(&pad()), false), old);
+        assert_eq!(apply(old, &Setup::Automatic, "", None, false), old);
     }
 
     #[test]
     fn motion_is_bound_even_when_buttons_already_match() {
         let pad = Pad { motion: Some((0, deck_guid(0x0200))), ..pad() };
         let old = "[Controls]\nplayer_0_button_a=\"engine:sdl,port:0,guid:abc,button:5\"\n";
-        let new = apply(old, &Setup::Automatic, "", Some(&pad));
+        let new = apply(old, &Setup::Automatic, "", Some(&pad), false);
         assert!(new.contains("button:5"), "keeps the button chosen in Eden");
         for side in ["motionleft", "motionright"] {
             assert!(new.contains(&format!(
                 "player_0_{side}=\"engine:sdl,motion:0,port:0,guid:03000000de2800000512000000026800\""
             )));
         }
-        assert_eq!(apply(&new, &Setup::Automatic, "", Some(&pad)), new);
+        assert_eq!(apply(&new, &Setup::Automatic, "", Some(&pad), false), new);
+        assert_eq!((motion_source(old), motion_source(&new)), ("Not set", "Deck sensor"));
         let server = "[Controls]\nplayer_0_button_a=guid:abc\nplayer_0_motionleft=engine:cemuhookudp\nplayer_0_motionright=engine:cemuhookudp\n";
-        assert_eq!(apply(server, &Setup::Automatic, "", Some(&pad)), server);
+        assert_eq!(apply(server, &Setup::Automatic, "", Some(&pad), false), server);
+    }
+
+    #[test]
+    fn the_motion_server_is_bound_once_installed() {
+        let old = "[Controls]\nplayer_0_button_a=guid:abc\n";
+        let new = apply(old, &Setup::Automatic, "", Some(&pad()), true);
+        assert_eq!(motion_source(&new), "Motion server");
+        assert_eq!(apply(&new, &Setup::Automatic, "", Some(&pad()), true), new);
     }
 
     #[test]
@@ -328,7 +360,7 @@ mod tests {
     #[test]
     fn a_profile_replaces_player_one() {
         let profile = "[Controls]\ntype=1\nbutton_a=\"engine:keyboard,code:1\"\nprofile_name=x\n";
-        let changed = apply("[Controls]\nplayer_0_type=0\n", &Setup::Profile("x".into()), profile, None);
+        let changed = apply("[Controls]\nplayer_0_type=0\n", &Setup::Profile("x".into()), profile, None, false);
         assert_eq!(changed, "[Controls]\nplayer_0_type=1\nplayer_0_button_a=\"engine:keyboard,code:1\"\n");
         assert_eq!(eden_guid([0x03, 0, 0x34, 0x12, 0xde, 0x28, 0, 0, 0xff, 0x11, 0, 0, 1, 0, 0, 0]), "03000000de280000ff11000001000000");
     }

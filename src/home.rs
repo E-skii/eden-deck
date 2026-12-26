@@ -7,6 +7,7 @@ pub const LIBRARY_COLUMNS: usize = 6;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DockButton {
     Library,
+    Settings,
     Rescan,
     Update,
     OpenEden,
@@ -16,7 +17,7 @@ pub enum DockButton {
 pub fn dock(playing: bool) -> &'static [DockButton] {
     use DockButton::*;
     // Eden's own window can only be opened when nothing is running.
-    if playing { &[Library, Rescan, Update, Exit] } else { &[Library, OpenEden, Rescan, Update, Exit] }
+    if playing { &[Library, Settings, Rescan, Update, Exit] } else { &[Library, Settings, OpenEden, Rescan, Update, Exit] }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

@@ -6,10 +6,12 @@ mod controls;
 mod dashboard;
 mod framegen;
 mod gfx;
+mod gyro;
 mod home;
 mod hotkeys;
 mod input;
 mod library;
+mod motion_server;
 mod mouse;
 mod nsp;
 mod picker;
@@ -109,6 +111,9 @@ struct App {
     hotkey: Option<(Hotkey, Instant)>,
     /// When to bring the menu back after a shortcut.
     reopen: Option<Instant>,
+    /// Open while the gyro test is on screen.
+    gyro: Option<gyro::Gyro>,
+    server_install: Option<Receiver<Result<(), &'static str>>>,
     message: Option<String>,
 }
 
@@ -156,6 +161,8 @@ impl App {
             confirm: None,
             hotkey: None,
             reopen: None,
+            gyro: None,
+            server_install: None,
             message,
         };
         app.setup_eden();
@@ -282,7 +289,7 @@ impl App {
                 // Motion from another device than the buttons means the Deck's hidden controller.
                 pad.motion.take_if(|(_, guid)| *guid != pad.guid);
             }
-            if let Err(error) = controls::prepare(&ini, &self.setup, pad.as_ref()) {
+            if let Err(error) = controls::prepare(&ini, &self.setup, pad.as_ref(), !self.preferences.deck_gyro && motion_server::installed()) {
                 self.message = Some(format!("Could not set up the controller: {error}"));
             }
         }
@@ -426,8 +433,9 @@ impl App {
             return true;
         }
         match self.home.handle(action, count, playing) {
-            Some(HomeChoice::Settings) => self.open_dashboard(Tab::Settings),
+            Some(HomeChoice::Settings) => self.open_dashboard(Tab::Menu),
             Some(HomeChoice::Dock(button)) => match button {
+                DockButton::Settings => self.open_dashboard(Tab::Menu),
                 DockButton::Library => {
                     self.home.library = true;
                     self.home.focus = Focus::Games;
@@ -585,6 +593,21 @@ impl App {
             }
             Choice::ApplyAndRestart => self.switch_to(Some(self.playing.clone())),
             Choice::Setup { forward } => self.change_setup(forward),
+            Choice::ResetGyroTest => {
+                if let Some(gyro) = &mut self.gyro {
+                    gyro.reset();
+                }
+            }
+            Choice::InstallMotionServer => {
+                if motion_server::installed() {
+                    self.message = Some("Already installed. Restart the game with Deck gyro Off to use it.".into());
+                } else if self.server_install.is_none() {
+                    self.server_install = Some(motion_server::install());
+                    self.message = Some("Downloading the motion server...".into());
+                }
+            }
+            Choice::OpenGyroTest => self.dashboard.enter(Tab::Gyro),
+            Choice::OpenGyroHelp => self.dashboard.enter(Tab::GyroHelp),
             Choice::DeckGyro => {
                 self.preferences.deck_gyro = !self.preferences.deck_gyro;
                 match self.preferences.save() {
@@ -764,7 +787,34 @@ impl App {
         self.set_frame_gen(setting, choices[(at + 1) % choices.len()].0);
     }
 
+    /// Reads the gyro only while its test page is showing.
+    fn test_gyro(&mut self) {
+        if !matches!(self.screen, Screen::Dashboard { .. }) || self.dashboard.tab != Tab::Gyro {
+            self.gyro = None;
+            return;
+        }
+        let instance = self.pad.as_ref().map(|pad| pad.instance);
+        if self.gyro.as_ref().is_none_or(|gyro| gyro.instance != instance) {
+            self.gyro = Some(gyro::Gyro::open(instance));
+        }
+        if let Some(gyro) = &mut self.gyro {
+            gyro.poll();
+        }
+    }
+
     fn tick(&mut self) {
+        self.test_gyro();
+        if let Some(result) = self.server_install.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.server_install = None;
+            self.message = Some(match result {
+                Ok(()) => {
+                    // The server replaces direct access to the Deck's controller.
+                    self.preferences.deck_gyro = false;
+                    self.preferences.save().err().unwrap_or_else(|| "Motion server installed. Restart the game.".into())
+                }
+                Err(error) => error.into(),
+            });
+        }
         if let Some(result) = self.installing.as_ref().and_then(|r| r.try_recv().ok()) {
             self.installing = None;
             self.frame_gen = framegen::status();
@@ -871,6 +921,7 @@ impl App {
                 .iter()
                 .map(|button| match button {
                     DockButton::Library => (Icon::Grid, "All games".into()),
+                    DockButton::Settings => (Icon::Gear, "Settings".into()),
                     DockButton::OpenEden => (Icon::Window, "Open Eden".into()),
                     DockButton::Rescan => (Icon::Refresh, "Rescan".into()),
                     DockButton::Update => (Icon::Up, if self.update.is_some() { "Updating..." } else { "Update" }.into()),
@@ -904,6 +955,7 @@ impl App {
             Tile::Page(Tab::Performance) => ("Performance", Icon::Gauge),
             Tile::Page(Tab::Tools) => ("Game tools", Icon::Camera),
             Tile::Page(Tab::Controller) => ("Controller", Icon::Pad),
+            Tile::Page(Tab::Gyro) => ("Gyro test and setup", Icon::Pad),
             Tile::Page(Tab::Settings) => ("Eden Deck", Icon::Gear),
             Tile::Page(Tab::AudioSetup) => ("Audio setup", Icon::VolumeUp),
             Tile::Page(Tab::EdenSettings) => ("Eden settings", Icon::Gear),
@@ -914,6 +966,7 @@ impl App {
             Tile::Page(Tab::Tools) => Some("Screenshot, dock mode, filters and restart"),
             Tile::Page(Tab::Controller) => Some("Type, buttons, vibration and motion"),
             Tile::Page(Tab::Settings) => Some("Sounds, launch and app behavior"),
+            Tile::Page(Tab::Gyro) => Some("Check the sensor and turn motion on"),
             Tile::Page(Tab::AudioSetup) => Some("Choose and test audio output"),
             Tile::Page(Tab::EdenSettings) => Some("Game volume"),
             Tile::Page(_) => Some("Settings"),
@@ -940,6 +993,7 @@ impl App {
             Tile::Page(Tab::Tools) => "Open in-game actions such as screenshot, dock mode and graphics filters.",
             Tile::Page(Tab::Controller) => "Open controller type, button layout, vibration and motion settings.",
             Tile::Page(Tab::Settings) => "Open Eden Deck preferences and links to audio and Eden settings.",
+            Tile::Page(Tab::Gyro) => "See live gyro readings and set up motion controls.",
             Tile::Page(Tab::AudioSetup) => "Choose the sound output device, test it, and refresh the device list.",
             Tile::Page(Tab::EdenSettings) => "Open settings stored in Eden's emulator configuration.",
             Tile::Page(_) => "Select to open this settings page.",
@@ -958,6 +1012,7 @@ impl App {
             Tile::Page(Tab::Tools) => "Only Restart game restarts anything",
             Tile::Page(Tab::Settings) => "Each setting says when it applies",
             Tile::Page(Tab::AudioSetup) => "No restart needed",
+            Tile::Page(Tab::Gyro) => "Testing needs no restart",
             _ => "",
         };
         ui::Tile { label, icon, detail: detail.map(String::from), help, applies, warning: false }
@@ -968,7 +1023,7 @@ impl App {
         let game = self.playing.as_ref().and_then(|p| self.games.iter().find(|g| &g.path == p));
         let selected = self.dashboard.selected;
         let (panel, note, hints) = match self.dashboard.tab {
-            tab @ (Tab::Quick | Tab::Tools) => {
+            tab @ (Tab::Quick | Tab::Tools | Tab::Menu) => {
                 let mut index = 0;
                 let rows = dashboard::rows(tab, playing)
                     .into_iter()
@@ -988,7 +1043,7 @@ impl App {
                     })
                     .collect();
                 let note = self.dashboard.confirming.then(|| "Press A again. Unsaved progress is lost.".to_string());
-                let panel = ui::Panel::Tiles { title: tab.title(), back: tab != Tab::Quick, rows, selected };
+                let panel = ui::Panel::Tiles { title: tab.title(), back: !matches!(tab, Tab::Quick | Tab::Menu), rows, selected };
                 (panel, note, vec![("A", "Select"), ("B", "Back")])
             }
             Tab::Settings => {
@@ -1040,6 +1095,110 @@ impl App {
                     warning: false,
                 };
                 (panel, None, vec![("B", "Back"), ("< >", "Saved automatically")])
+            }
+            Tab::Gyro => {
+                let status = self.gyro.as_ref().map_or(gyro::Status::NoData, gyro::Gyro::status);
+                let rate = self.gyro.as_ref().map_or([0.0; 3], |gyro| gyro.rate);
+                let row = |label: &str, value: String, help, applies, position| ui::Row {
+                    label: label.into(),
+                    applies,
+                    value,
+                    help,
+                    position,
+                    changed: false,
+                };
+                let axis = |label, value: f32, help| row(label, format!("{:+.0} deg/s", value.round()), help, "", None);
+                let on = self.preferences.deck_gyro;
+                let motion = index_of("motion_enabled");
+                let value = self.value(motion);
+                let known = !self.ini.is_empty();
+                let rows = vec![
+                    row("Sensor", status.label().into(), status.help(), "", None),
+                    axis("Tilt forward / back", rate[0], "Tip the top of the controller towards and away from you."),
+                    axis("Turn left / right", rate[1], "Turn the controller like a steering wheel lying flat."),
+                    axis("Lean left / right", rate[2], "Raise one side of the controller, then the other."),
+                    row(
+                        "Deck gyro (Gaming Mode)",
+                        if on { "On" } else { "Off" }.into(),
+                        "Lets Eden read the Deck's gyro with Steam Input on. Turn off if frame rate drops.",
+                        "Needs game restart",
+                        Some((usize::from(on), 2)),
+                    ),
+                    row(
+                        "Motion controls",
+                        if known { SETTINGS[motion].shown(value) } else { "-".into() },
+                        "Eden's motion switch. Keep On, with Button setup on Automatic.",
+                        "Needs game restart",
+                        if known { SETTINGS[motion].position(value) } else { None },
+                    ),
+                    row(
+                        "Motion server",
+                        match () {
+                            _ if self.server_install.is_some() => "Installing...",
+                            _ if motion_server::installed() => "Installed",
+                            _ => "Install",
+                        }
+                        .into(),
+                        "Downloads SteamDeckGyroDSU (third party, from GitHub). It runs in the background. No password.",
+                        "Needs game restart",
+                        None,
+                    ),
+                    row(
+                        "Eden takes motion from",
+                        controls::motion_source(&self.ini).into(),
+                        "Read from Eden's settings. It is updated when a game starts with Button setup on Automatic.",
+                        "",
+                        None,
+                    ),
+                    row(
+                        "How to set up",
+                        "8 steps".into(),
+                        "Select for Steam layout, switches, and a fallback if games still ignore the gyro.",
+                        "",
+                        None,
+                    ),
+                ];
+                let panel = ui::Panel::List {
+                    title: Tab::Gyro.title(),
+                    rows,
+                    apply: None,
+                    apply_help: None,
+                    selected,
+                    warning: false,
+                };
+                (panel, None, vec![("B", "Back"), ("< >", "Change switches")])
+            }
+            Tab::GyroHelp => {
+                let steps: [(&str, &str, &str); dashboard::GYRO_STEPS] = [
+                    ("1. Steam layout", "Gamepad", "Steam button > Controller settings: use a Gamepad layout. Keep Steam Input on."),
+                    ("2. Layout's gyro", "None first", "Leave Gyro behaviour as None. If the test says Sensor is off, try giving it a behaviour."),
+                    ("3. Test the sensor", "Says Working", "Go back and move the Deck. Numbers should change and Sensor should say Working."),
+                    ("4. Turn on", "Both switches", "Turn on Deck gyro and Motion controls. Set Controller > Button setup to Automatic."),
+                    ("5. Start the game", "Restart it", "Quit and start the game again. Also turn on motion in the game's own options if it has them."),
+                    ("Still not working?", "Motion server", "Go back and select Motion server to install it. It needs internet, not a password."),
+                    ("Then", "Deck gyro Off", "Keep Motion controls On and Button setup Automatic. Restart the game."),
+                    ("Check", "Eden takes motion", "After a game starts, Eden takes motion from should say Motion server."),
+                ];
+                let rows = steps
+                    .into_iter()
+                    .map(|(label, value, help)| ui::Row {
+                        label: label.into(),
+                        applies: "",
+                        value: value.into(),
+                        help,
+                        position: None,
+                        changed: false,
+                    })
+                    .collect();
+                let panel = ui::Panel::List {
+                    title: Tab::GyroHelp.title(),
+                    rows,
+                    apply: None,
+                    apply_help: None,
+                    selected,
+                    warning: false,
+                };
+                (panel, None, vec![("B", "Back")])
             }
             Tab::AudioSetup => {
                 let outputs = self.sounds.outputs();
@@ -1118,6 +1277,14 @@ impl App {
                         value: if on { "On" } else { "Off" }.into(),
                         help: "Lets Eden read the Deck's gyro with Steam Input on. Turn off if frame rate drops.",
                         position: Some((usize::from(on), 2)),
+                        changed: false,
+                    });
+                    rows.push(ui::Row {
+                        label: "Gyro setup and test".into(),
+                        applies: "",
+                        value: "Open".into(),
+                        help: "Live gyro readings, what Eden is set to use, and step-by-step setup.",
+                        position: None,
                         changed: false,
                     });
                 }
@@ -1278,19 +1445,12 @@ fn main() -> Result<(), String> {
     let mut active = None;
     let mut input = Input::default();
     let mut app = App::new(audio);
-    let launch_game = launch_game.or_else(|| {
+    let mut launch_game = launch_game.or_else(|| {
         app.preferences
             .launch_last_game
             .then(|| app.recent.iter().find(|path| path.is_file()).cloned())
             .flatten()
     });
-    if let Some(game) = launch_game {
-        if game.is_file() {
-            app.launch(Some(game));
-        } else {
-            app.message = Some(format!("The Steam shortcut's game file is missing: {}", game.display()));
-        }
-    }
     let mut canvas: Option<Canvas<Window>> = None;
     let mut drawn: Option<ui::View> = None;
     let mut animating = false;
@@ -1354,6 +1514,14 @@ fn main() -> Result<(), String> {
                 if had_window != app.needs_window() {
                     input.clear_pending();
                 }
+            }
+        }
+        // Only after the first events, so the controller is known and Eden can be set up for it.
+        if let Some(game) = launch_game.take() {
+            if game.is_file() {
+                app.launch(Some(game));
+            } else {
+                app.message = Some(format!("The Steam shortcut's game file is missing: {}", game.display()));
             }
         }
     }

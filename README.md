@@ -7,6 +7,14 @@ Opening the app shows a console-style home screen: a row of games (recent first)
 (or press **Y**). Press **A** to play. In game, **Select + Start** pauses and slides in Quick
 Access: the main controls, then pages for **Performance**, **Game tools**, **Controller** and
 **Eden Deck settings** (**B** goes back). **Home** there returns to your games with the current one still paused.
+**Settings** on the home screen (also the gear, or **Y**) opens a menu with **Gyro test and setup**,
+**Controller**, **Performance**, **Audio setup** and **Eden Deck** preferences. The gyro test shows live
+readings; it checks that the sensor works, not that a particular game uses it. It also shows what Eden
+takes motion from, and **How to set up** gives the steps (also reached from **Controller**). If Eden's
+direct access does not work, select **Motion server** on the gyro page. It installs
+[SteamDeckGyroDSU](https://github.com/kmicki/SteamDeckGyroDSU) 2.1.1 (checksum verified, no password)
+and, with **Deck gyro** off, **Automatic** button setup binds Eden to it at the next game start.
+To remove it, run `~/sdgyrodsu/uninstall.sh`.
 Highlight or hover a setting to see its function and usage in the left-side help card.
 
 The interface is drawn in software and uses the Inter typeface (see `assets/FONT-LICENSE.txt`).

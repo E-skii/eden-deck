@@ -36,6 +36,10 @@ pub enum Tab {
     EdenSettings,
     Performance,
     Controller,
+    /// The settings menu of the home screen.
+    Menu,
+    Gyro,
+    GyroHelp,
 }
 
 impl Tab {
@@ -48,6 +52,9 @@ impl Tab {
             Tab::EdenSettings => "Eden settings",
             Tab::Performance => "Performance",
             Tab::Controller => "Controller",
+            Tab::Menu => "Settings",
+            Tab::Gyro => "Gyro test and setup",
+            Tab::GyroHelp => "How to set up gyro",
         }
     }
 }
@@ -70,13 +77,20 @@ pub enum Choice {
     Setup { forward: bool },
     FrameGenSetup,
     DeckGyro,
+    ResetGyroTest,
+    OpenGyroTest,
+    OpenGyroHelp,
+    InstallMotionServer,
 }
+
+/// Rows of the gyro instructions.
+pub const GYRO_STEPS: usize = 8;
 
 #[derive(Default)]
 pub struct Dashboard {
     pub tab: Tab,
-    /// The page the panel was opened on; going back from it closes the panel.
-    root: Tab,
+    /// The pages passed through, with the highlight on each, for going back.
+    trail: Vec<(Tab, usize)>,
     pub selected: usize,
     pub confirming: bool,
 }
@@ -85,6 +99,11 @@ pub struct Dashboard {
 pub fn rows(tab: Tab, playing: bool) -> Vec<Vec<Tile>> {
     use Hotkey::*;
     use Tile::*;
+    if tab == Tab::Menu {
+        return [Tab::Gyro, Tab::Controller, Tab::Performance, Tab::AudioSetup, Tab::Settings]
+            .map(|page| vec![Page(page)])
+            .to_vec();
+    }
     if tab == Tab::Tools {
         return vec![
             vec![Live(Screenshot), Live(Docked), Live(SpeedLimit)],
@@ -135,49 +154,35 @@ fn navigate(rows: &[Vec<Tile>], selected: usize, action: Action) -> usize {
 
 impl Dashboard {
     pub fn open(&mut self, tab: Tab) {
-        *self = Self { tab, root: tab, ..Self::default() };
+        *self = Self { tab, ..Self::default() };
     }
 
-    /// Moves to a page from the main one.
+    /// Moves to a page from the current one.
     pub fn enter(&mut self, tab: Tab) {
+        self.trail.push((self.tab, self.selected));
         self.tab = tab;
         self.selected = 0;
         self.confirming = false;
     }
 
-    /// Returns to the main page with the way back in highlighted. False if there is nowhere
-    /// to go back to.
-    fn back(&mut self, playing: bool) -> bool {
-        if self.tab == self.root {
-            return false;
-        }
-        if self.tab == Tab::AudioSetup {
-            self.enter(Tab::Settings);
-            self.selected = preferences::SETTINGS.len() + 2;
-            return true;
-        }
-        if self.tab == Tab::EdenSettings {
-            self.enter(Tab::Settings);
-            self.selected = preferences::SETTINGS.len() + 3;
-            return true;
-        }
-        let from = Tile::Page(self.tab);
-        let at = rows(Tab::Quick, playing).concat().iter().position(|&t| t == from);
-        self.enter(Tab::Quick);
-        self.selected = at.unwrap_or(0);
+    /// Returns to the page before, with the way back in highlighted. False if this is the
+    /// page the panel was opened on.
+    fn back(&mut self) -> bool {
+        let Some((tab, selected)) = self.trail.pop() else { return false };
+        (self.tab, self.selected, self.confirming) = (tab, selected, false);
         true
     }
 
     /// `needs_confirm` says which choices would lose unsaved progress.
     pub fn handle(&mut self, action: Action, playing: bool, needs_confirm: impl Fn(Choice) -> bool) -> Option<Choice> {
         if action == Action::Cancel {
-            return (!self.back(playing)).then_some(Choice::Close);
+            return (!self.back()).then_some(Choice::Close);
         }
         if action != Action::Accept {
             self.confirming = false;
         }
         match self.tab {
-            Tab::Quick | Tab::Tools => {
+            Tab::Quick | Tab::Tools | Tab::Menu => {
                 let rows = rows(self.tab, playing);
                 let tiles: Vec<Tile> = rows.concat();
                 self.selected = self.selected.min(tiles.len() - 1);
@@ -205,6 +210,34 @@ impl Dashboard {
                 }
                 None
             }
+            Tab::Gyro => {
+                let rows = 9;
+                let row = self.selected.min(rows - 1);
+                match action {
+                    Action::Up => self.selected = (row + rows - 1) % rows,
+                    Action::Down => self.selected = (row + 1) % rows,
+                    Action::Accept if row < 4 => return Some(Choice::ResetGyroTest),
+                    Action::Left | Action::Right | Action::Accept if row == 4 => return Some(Choice::DeckGyro),
+                    Action::Left | Action::Right | Action::Accept if row == 5 => {
+                        let setting = SETTINGS.iter().position(|s| s.key() == "motion_enabled")?;
+                        return Some(Choice::Change { setting, forward: action != Action::Left });
+                    }
+                    Action::Accept if row == 6 => return Some(Choice::InstallMotionServer),
+                    Action::Accept if row == 8 => return Some(Choice::OpenGyroHelp),
+                    _ => {}
+                }
+                None
+            }
+            Tab::GyroHelp => {
+                let rows = GYRO_STEPS;
+                let row = self.selected.min(rows - 1);
+                match action {
+                    Action::Up => self.selected = (row + rows - 1) % rows,
+                    Action::Down => self.selected = (row + 1) % rows,
+                    _ => {}
+                }
+                None
+            }
             Tab::AudioSetup => {
                 let rows = 3;
                 let row = self.selected.min(rows - 1);
@@ -225,7 +258,7 @@ impl Dashboard {
                 // Rows after the settings: where Eden is and frame generation setup, or the
                 // controller setup.
                 let extra = match self.tab {
-                    Tab::Controller => 2,
+                    Tab::Controller => 3,
                     _ => 0,
                 };
                 let rows = shown.len() + extra + usize::from(playing);
@@ -245,6 +278,9 @@ impl Dashboard {
                     }
                     Action::Left | Action::Right | Action::Accept if row == shown.len() + 1 && self.tab == Tab::Controller => {
                         return Some(Choice::DeckGyro);
+                    }
+                    Action::Accept if row == shown.len() + 2 && self.tab == Tab::Controller => {
+                        return Some(Choice::OpenGyroTest);
                     }
                     Action::Accept if row >= shown.len() + extra => return self.confirmed(Choice::ApplyAndRestart, needs_confirm),
                     _ => {}
@@ -296,6 +332,21 @@ mod tests {
         assert_eq!(press(&mut d, Action::Cancel), Some(Choice::Close));
         d.open(Tab::Settings);
         assert_eq!(press(&mut d, Action::Cancel), Some(Choice::Close), "opened directly, so B closes");
+    }
+
+    #[test]
+    fn home_settings_menu_reaches_the_gyro_test_and_back() {
+        let mut d = Dashboard::default();
+        d.open(Tab::Menu);
+        assert_eq!(press(&mut d, Action::Accept), Some(Choice::Tile(Tile::Page(Tab::Gyro))));
+        d.enter(Tab::Gyro);
+        for _ in 0..4 {
+            press(&mut d, Action::Down);
+        }
+        assert_eq!(press(&mut d, Action::Accept), Some(Choice::DeckGyro));
+        assert_eq!(press(&mut d, Action::Cancel), None);
+        assert_eq!((d.tab, d.selected), (Tab::Menu, 0));
+        assert_eq!(press(&mut d, Action::Cancel), Some(Choice::Close));
     }
 
     #[test]
