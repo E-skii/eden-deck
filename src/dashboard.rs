@@ -211,7 +211,7 @@ impl Dashboard {
                 None
             }
             Tab::Gyro => {
-                let rows = 9;
+                let rows = 10;
                 let row = self.selected.min(rows - 1);
                 match action {
                     Action::Up => self.selected = (row + rows - 1) % rows,
@@ -223,7 +223,7 @@ impl Dashboard {
                         return Some(Choice::Change { setting, forward: action != Action::Left });
                     }
                     Action::Accept if row == 6 => return Some(Choice::InstallMotionServer),
-                    Action::Accept if row == 8 => return Some(Choice::OpenGyroHelp),
+                    Action::Accept if row == 9 => return Some(Choice::OpenGyroHelp),
                     _ => {}
                 }
                 None

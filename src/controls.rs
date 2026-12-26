@@ -182,6 +182,27 @@ fn without_deck(list: &str) -> String {
         .join(",")
 }
 
+/// Whether Eden opened any controller with a gyro the last time it ran, from its log.
+pub fn eden_saw_gyro(log: &str) -> Option<bool> {
+    let mut seen = log.lines().filter(|line| line.contains("Controller motion capabilities:")).peekable();
+    seen.peek()?;
+    Some(seen.any(|line| line.contains("gyro=true")))
+}
+
+/// Where Eden writes its log, which depends on where its settings file is.
+pub fn eden_log(ini: &Path) -> PathBuf {
+    let portable = ini.parent().and_then(Path::parent).filter(|dir| dir.file_name().is_some_and(|n| n == "user"));
+    portable
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| crate::config::home().join(".local/share"))
+                .join("eden")
+        })
+        .join("log/eden_log.txt")
+}
+
 /// What player 1's motion is bound to in Eden's file.
 pub fn motion_source(ini: &str) -> &'static str {
     let binding = settings::raw(ini, "Controls", "player_0_motionleft").unwrap_or_default();
@@ -198,13 +219,15 @@ pub fn motion_source(ini: &str) -> &'static str {
 
 /// Lets Eden open the Deck's controller for its gyro, next to Steam's virtual gamepad.
 pub fn reveal_motion(command: &mut Command) {
+    // Needed even if Steam hides nothing, in case its environment switched the driver off.
+    command.env("SDL_JOYSTICK_HIDAPI_STEAMDECK", "1");
     let Ok(mut list) = env::var("SDL_GAMECONTROLLER_IGNORE_DEVICES") else { return };
     if let Some(file) = list.strip_prefix('@') {
         list = fs::read_to_string(file).unwrap_or_default().replace('\n', ",");
     }
     let kept = without_deck(&list);
     if kept.split(',').count() < list.split(',').filter(|e| !e.trim().is_empty()).count() {
-        command.env("SDL_GAMECONTROLLER_IGNORE_DEVICES", kept).env("SDL_JOYSTICK_HIDAPI_STEAMDECK", "1");
+        command.env("SDL_GAMECONTROLLER_IGNORE_DEVICES", kept);
     }
 }
 
@@ -348,6 +371,16 @@ mod tests {
         let new = apply(old, &Setup::Automatic, "", Some(&pad()), true);
         assert_eq!(motion_source(&new), "Motion server");
         assert_eq!(apply(&new, &Setup::Automatic, "", Some(&pad()), true), new);
+    }
+
+    #[test]
+    fn reads_from_edens_log_whether_it_saw_a_gyro() {
+        let pad = "x <Info> Input: Controller motion capabilities: accel=false gyro=false\n";
+        let deck = "x <Info> Input: Controller motion capabilities: accel=true gyro=true\n";
+        assert_eq!(eden_saw_gyro("nothing"), None);
+        assert_eq!(eden_saw_gyro(pad), Some(false));
+        assert_eq!(eden_saw_gyro(&format!("{pad}{deck}")), Some(true));
+        assert_eq!(eden_log(Path::new("/a/user/config/qt-config.ini")), Path::new("/a/user/log/eden_log.txt"));
     }
 
     #[test]

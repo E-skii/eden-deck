@@ -113,6 +113,8 @@ struct App {
     reopen: Option<Instant>,
     /// Open while the gyro test is on screen.
     gyro: Option<gyro::Gyro>,
+    /// From Eden's log, read when the gyro page opens.
+    eden_saw_gyro: Option<bool>,
     server_install: Option<Receiver<Result<(), &'static str>>>,
     message: Option<String>,
 }
@@ -162,6 +164,7 @@ impl App {
             hotkey: None,
             reopen: None,
             gyro: None,
+            eden_saw_gyro: None,
             server_install: None,
             message,
         };
@@ -796,6 +799,8 @@ impl App {
         let instance = self.pad.as_ref().map(|pad| pad.instance);
         if self.gyro.as_ref().is_none_or(|gyro| gyro.instance != instance) {
             self.gyro = Some(gyro::Gyro::open(instance));
+            let log = controls::eden_log(&self.config.eden_config_path());
+            self.eden_saw_gyro = fs::read(log).ok().and_then(|bytes| controls::eden_saw_gyro(&String::from_utf8_lossy(&bytes)));
         }
         if let Some(gyro) = &mut self.gyro {
             gyro.poll();
@@ -1147,6 +1152,18 @@ impl App {
                         "Eden takes motion from",
                         controls::motion_source(&self.ini).into(),
                         "Read from Eden's settings. It is updated when a game starts with Button setup on Automatic.",
+                        "",
+                        None,
+                    ),
+                    row(
+                        "Eden found a gyro",
+                        match self.eden_saw_gyro {
+                            Some(true) => "Yes",
+                            Some(false) => "No",
+                            None => "No record",
+                        }
+                        .into(),
+                        "From Eden's last run. Quit the game first, then reopen this page.",
                         "",
                         None,
                     ),
