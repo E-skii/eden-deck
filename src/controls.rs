@@ -4,7 +4,7 @@
 //! from the one Desktop Mode sees, so a setup made in one place does nothing in the other.
 
 use crate::{config::config_path, settings};
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{env, fs, io, path::{Path, PathBuf}, process::Command};
 
 /// A connected controller, with the Eden bindings that suit it.
 #[derive(Clone, PartialEq, Debug)]
@@ -15,6 +15,8 @@ pub struct Pad {
     pub port: usize,
     /// (Eden key without the player prefix, SDL input such as `button:1`)
     pub inputs: Vec<(&'static str, String)>,
+    /// Where motion comes from, as (port, controller ID). Not always the pad giving the buttons.
+    pub motion: Option<(usize, String)>,
 }
 
 /// What to do with player 1 before a game starts.
@@ -95,15 +97,17 @@ fn apply(ini: &str, setup: &Setup, profile: &str, pad: Option<&Pad>) -> String {
         (Setup::Automatic, Some(pad)) => {
             let current = settings::raw(ini, "Controls", "player_0_button_a").unwrap_or_default();
             // Already bound to this controller: keep any changes made to it in Eden.
-            if current.contains(&format!("guid:{}", pad.guid)) {
-                return ini.to_string();
+            let mut lines: Vec<(String, String)> = Vec::new();
+            if !current.contains(&format!("guid:{}", pad.guid)) {
+                let device = format!("engine:sdl,port:{},guid:{}", pad.port, pad.guid);
+                for (key, input) in &pad.inputs {
+                    lines.extend(binding(key, &format!("{device},{input}")));
+                }
+                lines.push(("player_0_connected\\default".into(), "false".into()));
+                lines.push(("player_0_connected".into(), "true".into()));
             }
-            let device = format!("engine:sdl,port:{},guid:{}", pad.port, pad.guid);
-            let bindings = pad.inputs.iter().flat_map(|(key, input)| {
-                let key = format!("player_0_{key}");
-                [(format!("{key}\\default"), "false".into()), (key, format!("\"{device},{input}\""))]
-            });
-            bindings.chain([("player_0_connected\\default".into(), "false".into()), ("player_0_connected".into(), "true".into())]).collect()
+            lines.extend(motion_lines(ini, pad));
+            lines
         }
         _ => return ini.to_string(),
     };
@@ -116,6 +120,68 @@ fn apply(ini: &str, setup: &Setup, profile: &str, pad: Option<&Pad>) -> String {
         settings::swap_face_buttons(&changed)
     } else {
         changed
+    }
+}
+
+fn binding(key: &str, value: &str) -> [(String, String); 2] {
+    let key = format!("player_0_{key}");
+    [(format!("{key}\\default"), "false".into()), (key, format!("\"{value}\""))]
+}
+
+/// Motion bindings that need changing. A motion server (cemuhook) chosen in Eden is kept.
+fn motion_lines(ini: &str, pad: &Pad) -> Vec<(String, String)> {
+    let Some((port, guid)) = &pad.motion else { return Vec::new() };
+    let wanted = format!("engine:sdl,motion:0,port:{port},guid:{guid}");
+    ["motionleft", "motionright"]
+        .into_iter()
+        .filter(|key| {
+            let current = settings::raw(ini, "Controls", &format!("player_0_{key}")).unwrap_or_default();
+            !current.contains("engine:cemuhookudp") && current.trim_matches('"') != wanted
+        })
+        .flat_map(|key| binding(key, &wanted))
+        .collect()
+}
+
+/// The ID Eden gives the Deck's own controller, built from its USB revision.
+fn deck_guid(revision: u16) -> String {
+    let [low, high] = revision.to_le_bytes();
+    eden_guid([3, 0, 0, 0, 0xde, 0x28, 0, 0, 0x05, 0x12, 0, 0, low, high, b'h', 0])
+}
+
+/// The Deck's built-in controller, which Steam Input hides from programs.
+fn built_in_deck() -> Option<String> {
+    fs::read_dir("/sys/bus/usb/devices").ok()?.flatten().find_map(|device| {
+        let read = |name: &str| fs::read_to_string(device.path().join(name)).ok();
+        if read("idVendor")?.trim() != "28de" || read("idProduct")?.trim() != "1205" {
+            return None;
+        }
+        u16::from_str_radix(read("bcdDevice")?.trim(), 16).ok().map(deck_guid)
+    })
+}
+
+/// Steam Input's virtual gamepad (Valve 28de:11ff), which has no motion sensors.
+fn is_steam_pad(guid: &str) -> bool {
+    guid.get(8..12) == Some("de28") && guid.get(16..20) == Some("ff11")
+}
+
+/// Steam's list of controllers to ignore, without the Deck's own.
+fn without_deck(list: &str) -> String {
+    list.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && !entry.eq_ignore_ascii_case("0x28de/0x1205"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Lets Eden open the Deck's controller for its gyro, next to Steam's virtual gamepad.
+pub fn reveal_motion(command: &mut Command) {
+    let Ok(mut list) = env::var("SDL_GAMECONTROLLER_IGNORE_DEVICES") else { return };
+    if let Some(file) = list.strip_prefix('@') {
+        list = fs::read_to_string(file).unwrap_or_default().replace('\n', ",");
+    }
+    let kept = without_deck(&list);
+    if kept.split(',').count() < list.split(',').filter(|e| !e.trim().is_empty()).count() {
+        command.env("SDL_GAMECONTROLLER_IGNORE_DEVICES", kept).env("SDL_JOYSTICK_HIDAPI_STEAMDECK", "1");
     }
 }
 
@@ -201,7 +267,19 @@ pub fn describe(controller: &sdl2::controller::GameController, port: usize) -> O
             inputs.push((key, format!("axis_x:{x},axis_y:{y},offset_x:0.000000,offset_y:0.000000,invert_x:+,invert_y:+,deadzone:0.150000")));
         }
     }
-    Some(Pad { name, guid: eden_guid(guid.data), port, inputs })
+    let guid = eden_guid(guid.data);
+    // SAFETY: `raw` is live for both of these lookups.
+    let has_motion = unsafe {
+        sys::SDL_GameControllerHasSensor(raw, sys::SDL_SensorType::SDL_SENSOR_GYRO) == sys::SDL_bool::SDL_TRUE
+    };
+    let motion = if has_motion {
+        Some((port, guid.clone()))
+    } else if is_steam_pad(&guid) {
+        built_in_deck().map(|deck| (0, deck))
+    } else {
+        None
+    };
+    Some(Pad { name, guid, port, inputs, motion })
 }
 
 #[cfg(test)]
@@ -209,7 +287,7 @@ mod tests {
     use super::*;
 
     fn pad() -> Pad {
-        Pad { name: "Pad".into(), guid: "abc".into(), port: 0, inputs: vec![("button_a", "button:1".into()), ("button_b", "button:0".into())] }
+        Pad { name: "Pad".into(), guid: "abc".into(), port: 0, inputs: vec![("button_a", "button:1".into()), ("button_b", "button:0".into())], motion: None }
     }
 
     #[test]
@@ -222,6 +300,29 @@ mod tests {
         assert_eq!(apply(&new, &Setup::Automatic, "", Some(&pad())), new);
         assert_eq!(apply(old, &Setup::LeaveAlone, "", Some(&pad())), old);
         assert_eq!(apply(old, &Setup::Automatic, "", None), old);
+    }
+
+    #[test]
+    fn motion_is_bound_even_when_buttons_already_match() {
+        let pad = Pad { motion: Some((0, deck_guid(0x0200))), ..pad() };
+        let old = "[Controls]\nplayer_0_button_a=\"engine:sdl,port:0,guid:abc,button:5\"\n";
+        let new = apply(old, &Setup::Automatic, "", Some(&pad));
+        assert!(new.contains("button:5"), "keeps the button chosen in Eden");
+        for side in ["motionleft", "motionright"] {
+            assert!(new.contains(&format!(
+                "player_0_{side}=\"engine:sdl,motion:0,port:0,guid:03000000de2800000512000000026800\""
+            )));
+        }
+        assert_eq!(apply(&new, &Setup::Automatic, "", Some(&pad)), new);
+        let server = "[Controls]\nplayer_0_button_a=guid:abc\nplayer_0_motionleft=engine:cemuhookudp\nplayer_0_motionright=engine:cemuhookudp\n";
+        assert_eq!(apply(server, &Setup::Automatic, "", Some(&pad)), server);
+    }
+
+    #[test]
+    fn only_the_deck_is_taken_off_the_ignore_list() {
+        assert_eq!(without_deck("0x054c/0x0ce6,0x28DE/0x1205,0x045e/0x028e"), "0x054c/0x0ce6,0x045e/0x028e");
+        assert!(is_steam_pad("03000000de280000ff11000001000000"));
+        assert!(!is_steam_pad(&deck_guid(0x0200)));
     }
 
     #[test]

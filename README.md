@@ -46,7 +46,9 @@ stays in **All games**, where **Start** can show it again.
   **Automatic** (before a game, if player 1 is bound to a different controller than the one you are
   using, it is set up for yours; a swapped A/B layout is kept), **Leave as is**, or one of your saved
   Eden input profiles (applied exactly as saved). Also player 1's controller type, A/B and X/Y swap, vibration,
-  vibration strength and motion controls. These also apply the next time a game starts. Button
+  vibration strength and motion controls. **Automatic** also binds motion: in Gaming Mode, buttons
+  come from Steam's gamepad and gyro from the Deck's own controller. A motion server (cemuhook)
+  already chosen in Eden is kept. These also apply the next time a game starts. Button
   remapping of single buttons is done in Eden. Players 2 and up are not changed.
 
 Quick Access sends Eden's **default** keyboard shortcuts, so rebinding them in Eden breaks those

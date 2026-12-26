@@ -1,6 +1,6 @@
 //! Runs Eden in its own process group so it can be paused, resumed and closed.
 
-use crate::framegen;
+use crate::{controls, framegen};
 use std::{
     io,
     os::unix::process::CommandExt,
@@ -51,6 +51,7 @@ impl Eden {
         for name in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
             command.env_remove(name);
         }
+        controls::reveal_motion(&mut command);
         let frame_gen = framegen::configure(&mut command);
         let child = command.process_group(0).spawn()?;
         Ok(Self { child, kill_at: None, closing: false, frame_gen })
