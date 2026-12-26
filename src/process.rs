@@ -1,6 +1,6 @@
 //! Runs Eden in its own process group so it can be paused, resumed and closed.
 
-use crate::{controls, framegen};
+use crate::framegen;
 use std::{
     io,
     os::unix::process::CommandExt,
@@ -36,7 +36,7 @@ pub struct Eden {
 }
 
 impl Eden {
-    pub fn launch(eden: &Path, game: Option<&Path>, deck_gyro: bool) -> io::Result<Self> {
+    pub fn launch(eden: &Path, game: Option<&Path>) -> io::Result<Self> {
         let mut command = Command::new(eden);
         command.arg("-f");
         if let Some(game) = game {
@@ -50,9 +50,6 @@ impl Eden {
         // These describe our own AppImage and would mislead Eden's.
         for name in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
             command.env_remove(name);
-        }
-        if deck_gyro {
-            controls::reveal_motion(&mut command);
         }
         let frame_gen = framegen::configure(&mut command);
         let child = command.process_group(0).spawn()?;

@@ -73,8 +73,26 @@ fn deck_report(report: &[u8]) -> Option<([f32; 3], bool)> {
     Some(([degrees(30), degrees(34), -degrees(32)], live))
 }
 
+/// Acceleration in g and rotation in degrees per second, in the motion-server protocol's axes
+/// (the same mapping as SteamDeckGyroDSU).
+#[derive(Debug, PartialEq)]
+pub struct Motion {
+    pub accel: [f32; 3],
+    pub gyro: [f32; 3],
+}
+
+pub fn deck_motion(report: &[u8]) -> Option<Motion> {
+    if report.len() < 36 || report[..3] != [1, 0, 9] {
+        return None;
+    }
+    let value = |at: usize| f32::from(i16::from_le_bytes([report[at], report[at + 1]]));
+    let g = |at: usize| value(at) / 16384.0;
+    let turn = |at: usize| value(at) / 16.0;
+    Some(Motion { accel: [-g(24), -g(28), g(26)], gyro: [turn(30), -turn(34), turn(32)] })
+}
+
 /// Every raw HID interface of the built-in controller; only one of them reports motion.
-fn deck_devices() -> Vec<File> {
+pub fn deck_devices() -> Vec<File> {
     fs::read_dir("/sys/class/hidraw")
         .into_iter()
         .flatten()
@@ -163,6 +181,16 @@ impl Gyro {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_axes_for_the_motion_server() {
+        let mut report = [0u8; 64];
+        report[..3].copy_from_slice(&[1, 0, 9]);
+        report[26..28].copy_from_slice(&16384i16.to_le_bytes());
+        report[34..36].copy_from_slice(&160i16.to_le_bytes());
+        let motion = deck_motion(&report).unwrap();
+        assert_eq!((motion.accel[2], motion.gyro[1]), (1.0, -10.0));
+    }
 
     #[test]
     fn reads_deck_reports() {

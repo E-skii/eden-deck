@@ -84,7 +84,7 @@ pub enum Choice {
 }
 
 /// Rows of the gyro instructions.
-pub const GYRO_STEPS: usize = 8;
+pub const GYRO_STEPS: usize = 6;
 
 #[derive(Default)]
 pub struct Dashboard {

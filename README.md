@@ -10,11 +10,9 @@ Access: the main controls, then pages for **Performance**, **Game tools**, **Con
 **Settings** on the home screen (also the gear, or **Y**) opens a menu with **Gyro test and setup**,
 **Controller**, **Performance**, **Audio setup** and **Eden Deck** preferences. The gyro test shows live
 readings; it checks that the sensor works, not that a particular game uses it. It also shows what Eden
-takes motion from, and **How to set up** gives the steps (also reached from **Controller**). If Eden's
-direct access does not work, select **Motion server** on the gyro page. It installs
+takes motion from, and **How to set up** gives the steps (also reached from **Controller**). With **Gyro in games** off, **Motion server** can install
 [SteamDeckGyroDSU](https://github.com/kmicki/SteamDeckGyroDSU) 2.1.1 (checksum verified, no password)
-and, with **Deck gyro** off, **Automatic** button setup binds Eden to it at the next game start.
-To remove it, run `~/sdgyrodsu/uninstall.sh`.
+as a fallback. To remove it, run `~/sdgyrodsu/uninstall.sh`.
 Highlight or hover a setting to see its function and usage in the left-side help card.
 
 The interface is drawn in software and uses the Inter typeface (see `assets/FONT-LICENSE.txt`).
@@ -55,10 +53,11 @@ stays in **All games**, where **Start** can show it again.
   **Automatic** (before a game, if player 1 is bound to a different controller than the one you are
   using, it is set up for yours; a swapped A/B layout is kept), **Leave as is**, or one of your saved
   Eden input profiles (applied exactly as saved). Also player 1's controller type, A/B and X/Y swap, vibration,
-  vibration strength and motion controls. **Automatic** also binds motion: in Gaming Mode, buttons
-  come from Steam's gamepad and gyro from the Deck's own controller. A motion server (cemuhook)
-  already chosen in Eden is kept. In Gaming Mode the Deck's gyro also needs **Controller > Deck gyro**,
-  which is off by default; turn it off again if frame rate drops. These also apply the next time a game starts. Button
+  vibration strength and motion controls. **Gyro in games** (on by
+  default) passes the Deck's gyro to Eden: Eden Deck reads the controller and serves it on
+  `127.0.0.1:26761` using the motion-server protocol Eden has built in, and points player 1's motion
+  there when a game starts. Steam Input can stay on. An external controller with its own gyro is
+  bound directly instead (with **Automatic**). These also apply the next time a game starts. Button
   remapping of single buttons is done in Eden. Players 2 and up are not changed.
 
 Quick Access sends Eden's **default** keyboard shortcuts, so rebinding them in Eden breaks those

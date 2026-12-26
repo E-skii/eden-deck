@@ -102,8 +102,8 @@ pub struct Preferences {
     pub launch_last_game: bool,
     pub pause_on_quick_access: bool,
     pub shortcut_artwork: bool,
-    /// Let Eden open the Deck's own controller in Gaming Mode, for its gyro.
-    pub deck_gyro: bool,
+    /// Pass the Deck's gyro on to Eden.
+    pub gyro_in_games: bool,
 }
 
 impl Default for Preferences {
@@ -115,7 +115,7 @@ impl Default for Preferences {
             launch_last_game: false,
             pause_on_quick_access: true,
             shortcut_artwork: true,
-            deck_gyro: false,
+            gyro_in_games: true,
         }
     }
 }

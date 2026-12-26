@@ -7,6 +7,7 @@ mod dashboard;
 mod framegen;
 mod gfx;
 mod gyro;
+mod gyro_server;
 mod home;
 mod hotkeys;
 mod input;
@@ -113,8 +114,8 @@ struct App {
     reopen: Option<Instant>,
     /// Open while the gyro test is on screen.
     gyro: Option<gyro::Gyro>,
-    /// From Eden's log, read when the gyro page opens.
-    eden_saw_gyro: Option<bool>,
+    /// `None` if its port could not be opened.
+    gyro_server: Option<gyro_server::Server>,
     server_install: Option<Receiver<Result<(), &'static str>>>,
     message: Option<String>,
 }
@@ -164,7 +165,7 @@ impl App {
             hotkey: None,
             reopen: None,
             gyro: None,
-            eden_saw_gyro: None,
+            gyro_server: None,
             server_install: None,
             message,
         };
@@ -287,16 +288,25 @@ impl App {
         };
         let ini = self.config.eden_config_path();
         if self.eden.is_none() && ini.is_file() {
-            let mut pad = self.pad.clone();
-            if let Some(pad) = pad.as_mut().filter(|_| !self.preferences.deck_gyro) {
-                // Motion from another device than the buttons means the Deck's hidden controller.
-                pad.motion.take_if(|(_, guid)| *guid != pad.guid);
+            // Another controller's own gyro wins over the Deck's.
+            let own_gyro = self.pad.as_ref().is_some_and(|pad| pad.motion && !controls::is_deck(&pad.guid));
+            let server = match () {
+                _ if own_gyro => None,
+                _ if self.preferences.gyro_in_games && self.gyro_server.is_some() && !gyro::deck_devices().is_empty() => {
+                    Some(gyro_server::PORT)
+                }
+                _ if motion_server::installed() => Some(26760),
+                _ => None,
+            };
+            if let Some(gyro_server) = &self.gyro_server {
+                gyro_server.set_enabled(self.preferences.gyro_in_games);
+                gyro_server.sent.store(0, std::sync::atomic::Ordering::Relaxed);
             }
-            if let Err(error) = controls::prepare(&ini, &self.setup, pad.as_ref(), !self.preferences.deck_gyro && motion_server::installed()) {
+            if let Err(error) = controls::prepare(&ini, &self.setup, self.pad.as_ref(), server) {
                 self.message = Some(format!("Could not set up the controller: {error}"));
             }
         }
-        match Eden::launch(&program, game.as_deref(), self.preferences.deck_gyro) {
+        match Eden::launch(&program, game.as_deref()) {
             Ok(running) => {
                 if let Some(game) = &game {
                     config::remember(&mut self.recent, game);
@@ -603,7 +613,7 @@ impl App {
             }
             Choice::InstallMotionServer => {
                 if motion_server::installed() {
-                    self.message = Some("Already installed. Restart the game with Deck gyro Off to use it.".into());
+                    self.message = Some("Already installed. Restart the game with Gyro in games Off to use it.".into());
                 } else if self.server_install.is_none() {
                     self.server_install = Some(motion_server::install());
                     self.message = Some("Downloading the motion server...".into());
@@ -612,11 +622,14 @@ impl App {
             Choice::OpenGyroTest => self.dashboard.enter(Tab::Gyro),
             Choice::OpenGyroHelp => self.dashboard.enter(Tab::GyroHelp),
             Choice::DeckGyro => {
-                self.preferences.deck_gyro = !self.preferences.deck_gyro;
+                self.preferences.gyro_in_games = !self.preferences.gyro_in_games;
+                if let Some(server) = &self.gyro_server {
+                    server.set_enabled(self.preferences.gyro_in_games);
+                }
                 match self.preferences.save() {
                     Ok(()) => self.message = Some("Restart the game to apply.".into()),
                     Err(error) => {
-                        self.preferences.deck_gyro = !self.preferences.deck_gyro;
+                        self.preferences.gyro_in_games = !self.preferences.gyro_in_games;
                         self.message = Some(error);
                     }
                 }
@@ -799,8 +812,6 @@ impl App {
         let instance = self.pad.as_ref().map(|pad| pad.instance);
         if self.gyro.as_ref().is_none_or(|gyro| gyro.instance != instance) {
             self.gyro = Some(gyro::Gyro::open(instance));
-            let log = controls::eden_log(&self.config.eden_config_path());
-            self.eden_saw_gyro = fs::read(log).ok().and_then(|bytes| controls::eden_saw_gyro(&String::from_utf8_lossy(&bytes)));
         }
         if let Some(gyro) = &mut self.gyro {
             gyro.poll();
@@ -814,7 +825,7 @@ impl App {
             self.message = Some(match result {
                 Ok(()) => {
                     // The server replaces direct access to the Deck's controller.
-                    self.preferences.deck_gyro = false;
+                    self.preferences.gyro_in_games = false;
                     self.preferences.save().err().unwrap_or_else(|| "Motion server installed. Restart the game.".into())
                 }
                 Err(error) => error.into(),
@@ -1113,7 +1124,7 @@ impl App {
                     changed: false,
                 };
                 let axis = |label, value: f32, help| row(label, format!("{:+.0} deg/s", value.round()), help, "", None);
-                let on = self.preferences.deck_gyro;
+                let on = self.preferences.gyro_in_games;
                 let motion = index_of("motion_enabled");
                 let value = self.value(motion);
                 let known = !self.ini.is_empty();
@@ -1123,9 +1134,9 @@ impl App {
                     axis("Turn left / right", rate[1], "Turn the controller like a steering wheel lying flat."),
                     axis("Lean left / right", rate[2], "Raise one side of the controller, then the other."),
                     row(
-                        "Deck gyro (Gaming Mode)",
+                        "Gyro in games",
                         if on { "On" } else { "Off" }.into(),
-                        "Lets Eden read the Deck's gyro with Steam Input on. Turn off if frame rate drops.",
+                        "Eden Deck sends the Deck's gyro to Eden. Turn off to use another motion server.",
                         "Needs game restart",
                         Some((usize::from(on), 2)),
                     ),
@@ -1144,7 +1155,7 @@ impl App {
                             _ => "Install",
                         }
                         .into(),
-                        "Downloads SteamDeckGyroDSU (third party, from GitHub). It runs in the background. No password.",
+                        "Optional fallback: installs SteamDeckGyroDSU from GitHub. Not needed with Gyro in games.",
                         "Needs game restart",
                         None,
                     ),
@@ -1156,20 +1167,20 @@ impl App {
                         None,
                     ),
                     row(
-                        "Eden found a gyro",
-                        match self.eden_saw_gyro {
-                            Some(true) => "Yes",
-                            Some(false) => "No",
-                            None => "No record",
+                        "Sent to Eden",
+                        match &self.gyro_server {
+                            Some(server) if server.sent.load(std::sync::atomic::Ordering::Relaxed) > 0 => "Yes",
+                            Some(_) => "Not yet",
+                            None => "Unavailable",
                         }
                         .into(),
-                        "From Eden's last run. Quit the game first, then reopen this page.",
+                        "Says Yes once Eden asked for the gyro and was sent readings in the last game.",
                         "",
                         None,
                     ),
                     row(
                         "How to set up",
-                        "8 steps".into(),
+                        "6 steps".into(),
                         "Select for Steam layout, switches, and a fallback if games still ignore the gyro.",
                         "",
                         None,
@@ -1187,14 +1198,12 @@ impl App {
             }
             Tab::GyroHelp => {
                 let steps: [(&str, &str, &str); dashboard::GYRO_STEPS] = [
-                    ("1. Steam layout", "Gamepad", "Steam button > Controller settings: use a Gamepad layout. Keep Steam Input on."),
-                    ("2. Layout's gyro", "None first", "Leave Gyro behaviour as None. If the test says Sensor is off, try giving it a behaviour."),
-                    ("3. Test the sensor", "Says Working", "Go back and move the Deck. Numbers should change and Sensor should say Working."),
-                    ("4. Turn on", "Both switches", "Turn on Deck gyro and Motion controls. Set Controller > Button setup to Automatic."),
-                    ("5. Start the game", "Restart it", "Quit and start the game again. Also turn on motion in the game's own options if it has them."),
-                    ("Still not working?", "Motion server", "Go back and select Motion server to install it. It needs internet, not a password."),
-                    ("Then", "Deck gyro Off", "Keep Motion controls On and Button setup Automatic. Restart the game."),
-                    ("Check", "Eden takes motion", "After a game starts, Eden takes motion from should say Motion server."),
+                    ("1. Steam layout", "Gamepad", "Use a Gamepad layout. If Sensor says it is working, leave the gyro setting as it is."),
+                    ("2. Test the sensor", "Says Working", "Go back and move the Deck. Sensor should say Working."),
+                    ("3. Turn on", "Gyro in games", "Also keep Motion controls On. No server or Eden setup is needed."),
+                    ("4. Start the game", "Restart it", "A game already running must be quit and started again."),
+                    ("5. In the game", "Motion option", "Many games only use motion after you turn it on in their own options."),
+                    ("6. Check", "Sent to Eden", "Quit the game and look at Sent to Eden. Yes means Eden received the gyro."),
                 ];
                 let rows = steps
                     .into_iter()
@@ -1287,12 +1296,12 @@ impl App {
                         position: choices.iter().position(|c| *c == self.setup).map(|i| (i, choices.len())),
                         changed: false,
                     });
-                    let on = self.preferences.deck_gyro;
+                    let on = self.preferences.gyro_in_games;
                     rows.push(ui::Row {
-                        label: "Deck gyro (Gaming Mode)".into(),
+                        label: "Gyro in games".into(),
                         applies: "Needs game restart",
                         value: if on { "On" } else { "Off" }.into(),
-                        help: "Lets Eden read the Deck's gyro with Steam Input on. Turn off if frame rate drops.",
+                        help: "Eden Deck sends the Deck's gyro to Eden. Turn off to use another motion server.",
                         position: Some((usize::from(on), 2)),
                         changed: false,
                     });
@@ -1462,6 +1471,13 @@ fn main() -> Result<(), String> {
     let mut active = None;
     let mut input = Input::default();
     let mut app = App::new(audio);
+    match gyro_server::Server::start() {
+        Ok(server) => {
+            server.set_enabled(app.preferences.gyro_in_games);
+            app.gyro_server = Some(server);
+        }
+        Err(error) => app.message = Some(error),
+    }
     let mut launch_game = launch_game.or_else(|| {
         app.preferences
             .launch_last_game
