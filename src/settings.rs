@@ -1,6 +1,7 @@
 //! Reads and edits the handful of Eden settings shown on the dashboard.
 //! Eden stores each one as `key\default=false` plus `key=value` inside a `[Section]`.
 
+use crate::hotkeys::Hotkey;
 use crate::framegen;
 use std::{fs, io, path::{Path, PathBuf}};
 
@@ -307,6 +308,40 @@ pub fn raw<'a>(ini: &'a str, section: &str, key: &str) -> Option<&'a str> {
     })
 }
 
+/// Eden's name for a stored scaling filter, in the order its shortcut steps through them.
+pub fn filter_name(value: &str) -> &'static str {
+    value.parse().ok().and_then(|i: usize| FILTERS.get(i)).copied().unwrap_or("Unknown")
+}
+
+const FILTERS: [&str; 15] = [
+    "Nearest", "Bilinear", "Bicubic", "Gaussian", "Lanczos", "ScaleForce", "FSR", "Area",
+    "ZeroTangent", "B-Spline", "Mitchell", "Spline-1", "MMPX", "SGSR", "SGSR Edge",
+];
+
+/// What `ini` would say after Eden handles `key`. Eden only saves these when it closes, so
+/// this is how the menu follows a running game.
+pub fn after_shortcut(ini: &str, key: Hotkey) -> String {
+    let (section, name, value) = match key {
+        Hotkey::Docked => ("System", "use_docked_mode", flip(ini, "use_docked_mode", "1", "0")),
+        Hotkey::GpuMode => ("Renderer", "gpu_accuracy", flip(ini, "gpu_accuracy", "1", "0")),
+        Hotkey::SpeedLimit => ("Core", "use_speed_limit", if USE_SPEED_LIMIT.read(ini) == "false" { "true" } else { "false" }.to_string()),
+        Hotkey::Filter => {
+            let current: usize = by_key("scaling_filter").read(ini).parse().unwrap_or(0);
+            ("Renderer", "scaling_filter", ((current + 1) % FILTERS.len()).to_string())
+        }
+        Hotkey::Screenshot | Hotkey::Mute | Hotkey::VolumeDown | Hotkey::VolumeUp => return ini.to_string(),
+    };
+    set_lines(ini, section, &[(format!("{name}\\default"), "false".into()), (name.into(), value)])
+}
+
+pub fn by_key(key: &str) -> &'static Setting {
+    SETTINGS.iter().find(|setting| setting.key == key).expect("a listed setting")
+}
+
+fn flip(ini: &str, key: &str, one: &str, other: &str) -> String {
+    if by_key(key).read(ini) == one { other } else { one }.to_string()
+}
+
 /// Sets several `key=value` lines in `[section]`, replacing any with the same keys.
 pub fn set_lines(ini: &str, section: &str, entries: &[(String, String)]) -> String {
     let header = format!("[{section}]");
@@ -436,6 +471,18 @@ mod tests {
 
     fn find(key: &str) -> &'static Setting {
         SETTINGS.iter().find(|s| s.key == key).unwrap()
+    }
+
+    #[test]
+    fn follows_edens_shortcuts() {
+        let ini = "[Renderer]\nscaling_filter=14\ngpu_accuracy=1\n[System]\nuse_docked_mode=1\n";
+        assert_eq!(by_key("scaling_filter").read(&after_shortcut(ini, Hotkey::Filter)), "0");
+        assert_eq!(by_key("gpu_accuracy").read(&after_shortcut(ini, Hotkey::GpuMode)), "0");
+        assert_eq!(by_key("use_docked_mode").read(&after_shortcut(ini, Hotkey::Docked)), "0");
+        let unlimited = after_shortcut(ini, Hotkey::SpeedLimit);
+        assert_eq!(USE_SPEED_LIMIT.read(&unlimited), "false");
+        assert_eq!(USE_SPEED_LIMIT.read(&after_shortcut(&unlimited, Hotkey::SpeedLimit)), "true");
+        assert_eq!((filter_name("6"), filter_name("99")), ("FSR", "Unknown"));
     }
 
     #[test]

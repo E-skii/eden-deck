@@ -102,6 +102,8 @@ struct App {
     /// Settings waiting for Eden to exit, because it rewrites its file on the way out.
     pending: BTreeMap<usize, &'static str>,
     ini: String,
+    /// The running game's settings: Eden's file at launch, plus the shortcuts sent since.
+    live: String,
     dashboard: Dashboard,
     screen: Screen,
     home: Home,
@@ -156,6 +158,7 @@ impl App {
             next: None,
             pending: BTreeMap::new(),
             ini: String::new(),
+            live: String::new(),
             dashboard: Dashboard::default(),
             screen,
             picker: None,
@@ -306,6 +309,7 @@ impl App {
                 self.message = Some(format!("Could not set up the controller: {error}"));
             }
         }
+        self.live = fs::read_to_string(&ini).unwrap_or_default();
         match Eden::launch(&program, game.as_deref()) {
             Ok(running) => {
                 if let Some(game) = &game {
@@ -856,9 +860,12 @@ impl App {
         if let Some((key, at)) = self.hotkey {
             if Instant::now() >= at {
                 self.hotkey = None;
-                if let Err(error) = key.send() {
-                    self.message = Some(format!("Could not send the shortcut: {error}"));
-                    eprintln!("shortcut failed: {error}");
+                match key.send() {
+                    Ok(()) => self.live = settings::after_shortcut(&self.live, key),
+                    Err(error) => {
+                        self.message = Some(format!("Could not send the shortcut: {error}"));
+                        eprintln!("shortcut failed: {error}");
+                    }
                 }
                 self.reopen = Some(Instant::now() + RETURN_DELAY);
             }
@@ -960,10 +967,10 @@ impl App {
             Tile::OpenEden => ("Open Eden", Icon::Window),
             Tile::Rescan => ("Rescan", Icon::Refresh),
             Tile::Live(Hotkey::Screenshot) => ("Screenshot", Icon::Camera),
-            Tile::Live(Hotkey::Docked) => ("Dock mode", Icon::Dock),
-            Tile::Live(Hotkey::Filter) => ("Next filter", Icon::Filter),
+            Tile::Live(Hotkey::Docked) => ("Console mode", Icon::Dock),
+            Tile::Live(Hotkey::Filter) => ("Filter", Icon::Filter),
             Tile::Live(Hotkey::GpuMode) => ("GPU mode", Icon::Chip),
-            Tile::Live(Hotkey::SpeedLimit) => ("Limit on/off", Icon::Gauge),
+            Tile::Live(Hotkey::SpeedLimit) => ("Speed limit", Icon::Gauge),
             Tile::Live(Hotkey::Mute) => ("Mute", Icon::Mute),
             Tile::Live(Hotkey::VolumeDown) => ("Volume -", Icon::VolumeDown),
             Tile::Live(Hotkey::VolumeUp) => ("Volume +", Icon::VolumeUp),
@@ -1014,11 +1021,6 @@ impl App {
             Tile::Page(Tab::EdenSettings) => "Open settings stored in Eden's emulator configuration.",
             Tile::Page(_) => "Select to open this settings page.",
         };
-        let label = match tile {
-            Tile::FrameGen if self.value(index_of("multiplier")) != "1" => format!("{label} {}x", self.value(index_of("multiplier"))),
-            Tile::FrameGen => format!("{label} off"),
-            _ => label.into(),
-        };
         let applies = match tile {
             Tile::Live(_) => "No restart needed",
             Tile::FrameGen => "No restart needed, except once on first use",
@@ -1031,7 +1033,34 @@ impl App {
             Tile::Page(Tab::Gyro) => "Testing needs no restart",
             _ => "",
         };
-        ui::Tile { label, icon, detail: detail.map(String::from), help, applies, warning: false }
+        ui::Tile { label: label.into(), icon, detail: detail.map(String::from), help, applies, warning: false, state: self.tile_state(tile) }
+    }
+
+    /// What a game tool is set to right now, and whether that counts as on.
+    fn tile_state(&self, tile: Tile) -> Option<(String, bool)> {
+        let live = |key| settings::by_key(key).read(&self.live);
+        let value = match tile {
+            Tile::Live(Hotkey::Docked) => if live("use_docked_mode") == "0" { "Handheld" } else { "Docked" },
+            Tile::Live(Hotkey::Filter) => settings::filter_name(live("scaling_filter")),
+            Tile::Live(Hotkey::GpuMode) => if live("gpu_accuracy") == "0" { "Fast" } else { "Accurate" },
+            Tile::Live(Hotkey::SpeedLimit) => {
+                return Some(match live("speed_limit") {
+                    "unlimited" => ("Off".into(), false),
+                    percent => (format!("{percent}%"), true),
+                })
+            }
+            Tile::FrameGen => {
+                let multiplier = self.value(index_of("multiplier"));
+                return Some(match () {
+                    _ if self.frame_gen != framegen::Status::Ready => ("Set up".into(), false),
+                    _ if multiplier == "1" => ("Off".into(), false),
+                    _ if self.eden.as_ref().is_some_and(|eden| !eden.frame_gen) => ("Restart".into(), false),
+                    _ => (format!("{multiplier}x"), true),
+                });
+            }
+            _ => return None,
+        };
+        Some((value.into(), true))
     }
 
     fn panel_view(&self) -> (ui::Screen, Option<String>, Vec<(&'static str, &'static str)>) {

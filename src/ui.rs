@@ -49,6 +49,8 @@ pub struct Tile {
     /// Whether it needs a restart, shown under the explanation. Empty if it changes nothing.
     pub applies: &'static str,
     pub warning: bool,
+    /// The setting's current value, and whether to show it as lit rather than off.
+    pub state: Option<(String, bool)>,
 }
 
 #[derive(PartialEq, Clone)]
@@ -319,6 +321,8 @@ impl Painter {
     fn status(&mut self, f: &mut Frame, view: &View, settings_focused: bool, in_panel: bool, gear: bool) {
         let fonts = &mut self.fonts;
         let mut right = 1224.0;
+        let percent = view.battery.map(|level| format!("{}%", level.min(100)));
+        let percent_width = percent.as_ref().map_or(0.0, |text| Frame::measure(fonts, text, 18.0, Weight::Medium));
         if gear {
             let button = Rect::new(right - 52.0, 30.0, 52.0, 52.0);
             self.hits.push((button, Hit::Gear));
@@ -334,12 +338,14 @@ impl Painter {
         } else if in_panel {
             // The panel covers the right side, so the clock moves left.
             let width = Frame::measure(fonts, &view.clock, 22.0, Weight::Medium);
-            right = 56.0 + width + if view.battery.is_some() { 92.0 } else { 0.0 };
+            right = 56.0 + width + if percent.is_some() { 62.0 + percent_width } else { 0.0 };
         }
         let width = Frame::measure(fonts, &view.clock, 22.0, Weight::Medium);
         f.text(fonts, &view.clock, right - width, 45.0, 22.0, Weight::Medium, TEXT, width + 2.0);
-        if let Some(level) = view.battery {
-            let x = right - width - 56.0;
+        if let Some((level, percent)) = view.battery.zip(percent) {
+            let label = right - width - 16.0 - percent_width;
+            f.text(fonts, &percent, label, 47.0, 18.0, Weight::Medium, TEXT, percent_width + 2.0);
+            let x = label - 46.0;
             f.ring(Rect::new(x, 47.0, 34.0, 18.0), 5.0, 2.0, TEXT.alpha(0.8));
             f.fill(Rect::new(x + 35.0, 52.0, 3.0, 8.0), 1.5, TEXT.alpha(0.8));
             let color = if level <= 20 { DANGER } else { ACCENT_2 };
@@ -546,6 +552,7 @@ impl Painter {
                     let height = match () {
                         _ if link => 62.0,
                         _ if row.len() == 1 => 68.0,
+                        _ if row.iter().any(|tile| tile.state.is_some()) => 114.0,
                         _ => 84.0,
                     };
                     let w = (width - 12.0 * (row.len() as f32 - 1.0)) / row.len() as f32;
@@ -576,6 +583,12 @@ impl Painter {
                         } else {
                             f.icon(tile.icon, (r.x + w / 2.0, r.y + 32.0), 27.0, TEXT);
                             centered(f, fonts, &tile.label, r.grow(-6.0), r.y + 56.0, 15.0, Weight::Medium, TEXT);
+                            if let Some((value, lit)) = &tile.state {
+                                let pill = Rect::new(r.x + 10.0, r.y + 80.0, r.w - 20.0, 26.0);
+                                f.fill(pill, 13.0, if *lit { ACCENT_2 } else { PANEL });
+                                let color = if *lit { PANEL } else { MUTED };
+                                centered(f, fonts, value, pill.grow(-4.0), pill.y + 5.0, 15.0, Weight::Bold, color);
+                            }
                         }
                         if active {
                             focused = Some(r);
