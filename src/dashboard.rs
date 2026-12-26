@@ -69,6 +69,7 @@ pub enum Choice {
     /// Step through the ways of setting up the controller.
     Setup { forward: bool },
     FrameGenSetup,
+    DeckGyro,
 }
 
 #[derive(Default)]
@@ -224,7 +225,7 @@ impl Dashboard {
                 // Rows after the settings: where Eden is and frame generation setup, or the
                 // controller setup.
                 let extra = match self.tab {
-                    Tab::Controller => 1,
+                    Tab::Controller => 2,
                     _ => 0,
                 };
                 let rows = shown.len() + extra + usize::from(playing);
@@ -241,6 +242,9 @@ impl Dashboard {
                     }
                     Action::Left | Action::Right | Action::Accept if row == shown.len() && self.tab == Tab::Controller => {
                         return Some(Choice::Setup { forward: action != Action::Left });
+                    }
+                    Action::Left | Action::Right | Action::Accept if row == shown.len() + 1 && self.tab == Tab::Controller => {
+                        return Some(Choice::DeckGyro);
                     }
                     Action::Accept if row >= shown.len() + extra => return self.confirmed(Choice::ApplyAndRestart, needs_confirm),
                     _ => {}

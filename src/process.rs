@@ -36,7 +36,7 @@ pub struct Eden {
 }
 
 impl Eden {
-    pub fn launch(eden: &Path, game: Option<&Path>) -> io::Result<Self> {
+    pub fn launch(eden: &Path, game: Option<&Path>, deck_gyro: bool) -> io::Result<Self> {
         let mut command = Command::new(eden);
         command.arg("-f");
         if let Some(game) = game {
@@ -51,7 +51,9 @@ impl Eden {
         for name in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
             command.env_remove(name);
         }
-        controls::reveal_motion(&mut command);
+        if deck_gyro {
+            controls::reveal_motion(&mut command);
+        }
         let frame_gen = framegen::configure(&mut command);
         let child = command.process_group(0).spawn()?;
         Ok(Self { child, kill_at: None, closing: false, frame_gen })

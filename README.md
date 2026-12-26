@@ -26,14 +26,15 @@ meets this requirement.
 stays in **All games**, where **Start** can show it again.
 
 - **Quick Access:** resume, home, quit and volume up front; screenshot, dock/undock, filter, GPU
-  mode, speed limit, frame generation and restart under **Game tools**.
+  mode, speed limiter on/off, frame generation and restart under **Game tools**. After a shortcut the menu returns.
 - **Eden Deck settings:** UI sounds and volume, audio output setup and test tone, launching the last
   game on startup, pausing in Quick Access, Steam shortcut artwork, Eden's AppImage and frame-generation
   setup. **Eden emulator settings** is a separate option at the bottom.
 - Highlight or hover any setting to see an explanation in the left-side help card.
 - **Performance:** every video setting: FSR super resolution (one setting for FSR 1 upscaling:
   **Native** 1x, **Quality** 0.75x, **Performance** 0.5x), resolution, scaling filter, FSR sharpness,
-  anti-aliasing, console mode, V-Sync, GPU accuracy, async shaders, VRAM usage and frame generation.
+  anti-aliasing, console mode, V-Sync, GPU accuracy, async shaders, VRAM usage, speed limit, CPU clock and
+  accuracy, shader cache, texture decoding and frame generation. Each row says when it takes effect.
   These apply the next time a game starts, except frame generation.
 - **Frame generation:** uses [lsfg-vk](https://lsfg-vk.dev) 2.0, because Eden's own is Android-only.
   **Settings > Frame gen setup** downloads the official build (checksum verified) into `~/.local`,
@@ -48,7 +49,8 @@ stays in **All games**, where **Start** can show it again.
   Eden input profiles (applied exactly as saved). Also player 1's controller type, A/B and X/Y swap, vibration,
   vibration strength and motion controls. **Automatic** also binds motion: in Gaming Mode, buttons
   come from Steam's gamepad and gyro from the Deck's own controller. A motion server (cemuhook)
-  already chosen in Eden is kept. These also apply the next time a game starts. Button
+  already chosen in Eden is kept. In Gaming Mode the Deck's gyro also needs **Controller > Deck gyro**,
+  which is off by default; turn it off again if frame rate drops. These also apply the next time a game starts. Button
   remapping of single buttons is done in Eden. Players 2 and up are not changed.
 
 Quick Access sends Eden's **default** keyboard shortcuts, so rebinding them in Eden breaks those

@@ -52,6 +52,8 @@ pub struct Tile {
 #[derive(PartialEq, Clone)]
 pub struct Row {
     pub label: String,
+    /// When a change takes effect, shown under the label.
+    pub applies: &'static str,
     pub value: String,
     /// Explanation for the selected setting, shown in the panel's left area.
     pub help: &'static str,
@@ -602,7 +604,12 @@ impl Painter {
                     if row.changed {
                         f.circle((r.x + 14.0, r.y + 30.0), 4.0, ACCENT_2);
                     }
-                    f.text(fonts, &row.label, r.x + 28.0, r.y + 20.0, 19.0, Weight::Medium, TEXT, 270.0);
+                    let label_y = if row.applies.is_empty() { r.y + 20.0 } else { r.y + 10.0 };
+                    f.text(fonts, &row.label, r.x + 28.0, label_y, 19.0, Weight::Medium, TEXT, 270.0);
+                    if !row.applies.is_empty() {
+                        let color = if active { TEXT } else { MUTED };
+                        f.text(fonts, row.applies, r.x + 28.0, r.y + 36.0, 13.0, Weight::Regular, color, 270.0);
+                    }
                     let value_width = Frame::measure(fonts, &row.value, 18.0, Weight::Bold).min(230.0);
                     let right = r.x + r.w - 40.0;
                     let color = if active { TEXT } else { ACCENT_2.mix(TEXT, 0.4) };

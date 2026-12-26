@@ -43,6 +43,8 @@ use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::mpsc::Receiver
 
 /// Time for Eden to get keyboard focus back before a shortcut is sent.
 const FOCUS_DELAY: Duration = Duration::from_millis(500);
+/// Time for Eden to act on a shortcut before the menu covers it again.
+const RETURN_DELAY: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Confirm {
@@ -105,6 +107,8 @@ struct App {
     /// A home screen action waiting for a second press.
     confirm: Option<Confirm>,
     hotkey: Option<(Hotkey, Instant)>,
+    /// When to bring the menu back after a shortcut.
+    reopen: Option<Instant>,
     message: Option<String>,
 }
 
@@ -151,6 +155,7 @@ impl App {
             home: Home::default(),
             confirm: None,
             hotkey: None,
+            reopen: None,
             message,
         };
         app.setup_eden();
@@ -214,10 +219,23 @@ impl App {
         }
         self.reload_ini();
         self.hotkey = None;
+        self.reopen = None;
         self.message = None;
         self.confirm = None;
         self.screen = Screen::Dashboard { from_home: self.screen == Screen::Home };
         self.dashboard.open(tab);
+    }
+
+    /// Shows the menu again on the same page and button, after a shortcut.
+    fn return_to_menu(&mut self) {
+        let Some(eden) = &self.eden else { return };
+        if self.screen != Screen::Game || eden.closing() {
+            return;
+        }
+        if self.preferences.pause_on_quick_access {
+            eden.pause();
+        }
+        self.screen = Screen::Dashboard { from_home: false };
     }
 
     /// Back to wherever the dashboard was opened from.
@@ -259,11 +277,16 @@ impl App {
         };
         let ini = self.config.eden_config_path();
         if self.eden.is_none() && ini.is_file() {
-            if let Err(error) = controls::prepare(&ini, &self.setup, self.pad.as_ref()) {
+            let mut pad = self.pad.clone();
+            if let Some(pad) = pad.as_mut().filter(|_| !self.preferences.deck_gyro) {
+                // Motion from another device than the buttons means the Deck's hidden controller.
+                pad.motion.take_if(|(_, guid)| *guid != pad.guid);
+            }
+            if let Err(error) = controls::prepare(&ini, &self.setup, pad.as_ref()) {
                 self.message = Some(format!("Could not set up the controller: {error}"));
             }
         }
-        match Eden::launch(&program, game.as_deref()) {
+        match Eden::launch(&program, game.as_deref(), self.preferences.deck_gyro) {
             Ok(running) => {
                 if let Some(game) = &game {
                     config::remember(&mut self.recent, game);
@@ -562,6 +585,16 @@ impl App {
             }
             Choice::ApplyAndRestart => self.switch_to(Some(self.playing.clone())),
             Choice::Setup { forward } => self.change_setup(forward),
+            Choice::DeckGyro => {
+                self.preferences.deck_gyro = !self.preferences.deck_gyro;
+                match self.preferences.save() {
+                    Ok(()) => self.message = Some("Restart the game to apply.".into()),
+                    Err(error) => {
+                        self.preferences.deck_gyro = !self.preferences.deck_gyro;
+                        self.message = Some(error);
+                    }
+                }
+            }
             Choice::FrameGenSetup => {
                 self.frame_gen = framegen::status();
                 if self.frame_gen != framegen::Status::NotInstalled {
@@ -761,13 +794,19 @@ impl App {
                     self.message = Some(format!("Could not send the shortcut: {error}"));
                     eprintln!("shortcut failed: {error}");
                 }
+                self.reopen = Some(Instant::now() + RETURN_DELAY);
             }
+        }
+        if self.reopen.is_some_and(|at| Instant::now() >= at) {
+            self.reopen = None;
+            self.return_to_menu();
         }
         let Some(status) = self.eden.as_mut().and_then(Eden::poll) else { return };
         let asked = self.eden.as_ref().is_some_and(Eden::closing);
         self.eden = None;
         self.playing = None;
         self.hotkey = None;
+        self.reopen = None;
         self.go_home();
         // Eden may have cached new game icons while it was running.
         for game in &mut self.games {
@@ -857,7 +896,7 @@ impl App {
             Tile::Live(Hotkey::Docked) => ("Dock mode", Icon::Dock),
             Tile::Live(Hotkey::Filter) => ("Next filter", Icon::Filter),
             Tile::Live(Hotkey::GpuMode) => ("GPU mode", Icon::Chip),
-            Tile::Live(Hotkey::SpeedLimit) => ("Speed limit", Icon::Gauge),
+            Tile::Live(Hotkey::SpeedLimit) => ("Limit on/off", Icon::Gauge),
             Tile::Live(Hotkey::Mute) => ("Mute", Icon::Mute),
             Tile::Live(Hotkey::VolumeDown) => ("Volume -", Icon::VolumeDown),
             Tile::Live(Hotkey::VolumeUp) => ("Volume +", Icon::VolumeUp),
@@ -876,7 +915,7 @@ impl App {
             Tile::Page(Tab::Controller) => Some("Type, buttons, vibration and motion"),
             Tile::Page(Tab::Settings) => Some("Sounds, launch and app behavior"),
             Tile::Page(Tab::AudioSetup) => Some("Choose and test audio output"),
-            Tile::Page(Tab::EdenSettings) => Some("Volume and speed limit"),
+            Tile::Page(Tab::EdenSettings) => Some("Game volume"),
             Tile::Page(_) => Some("Settings"),
             _ => None,
         };
@@ -888,14 +927,14 @@ impl App {
             Tile::Exit => "Close Eden Deck. A running game is closed first.",
             Tile::OpenEden => "Open Eden without selecting a game.",
             Tile::Rescan => "Search your configured game folders again and refresh the library.",
-            Tile::Live(Hotkey::Screenshot) => "Ask Eden to capture a screenshot using its default screenshot shortcut.",
-            Tile::Live(Hotkey::Docked) => "Toggle Eden's Docked and Handheld console profiles.",
-            Tile::Live(Hotkey::Filter) => "Cycle to the next graphics filter using Eden's default shortcut.",
-            Tile::Live(Hotkey::GpuMode) => "Cycle Eden's GPU accuracy mode using its default shortcut.",
-            Tile::Live(Hotkey::SpeedLimit) => "Cycle Eden's game speed limit using its default shortcut.",
-            Tile::Live(Hotkey::Mute) => "Mute or unmute the game's audio.",
-            Tile::Live(Hotkey::VolumeDown) => "Lower the game's audio volume.",
-            Tile::Live(Hotkey::VolumeUp) => "Raise the game's audio volume.",
+            Tile::Live(Hotkey::Screenshot) => "Take a screenshot, then return here.",
+            Tile::Live(Hotkey::Docked) => "Switch between Docked and Handheld. Applies now.",
+            Tile::Live(Hotkey::Filter) => "Cycle to the next graphics filter. Applies now.",
+            Tile::Live(Hotkey::GpuMode) => "Switch GPU accuracy. Applies now.",
+            Tile::Live(Hotkey::SpeedLimit) => "Turn the speed limiter off or on. Applies now. Set the percentage under Performance.",
+            Tile::Live(Hotkey::Mute) => "Mute or unmute the game. Applies now.",
+            Tile::Live(Hotkey::VolumeDown) => "Lower the game volume. Applies now.",
+            Tile::Live(Hotkey::VolumeUp) => "Raise the game volume. Applies now.",
             Tile::FrameGen => "Cycle frame generation. LSFG setup and Lossless Scaling are required.",
             Tile::Page(Tab::Performance) => "Open video settings, including resolution, FSR and frame generation.",
             Tile::Page(Tab::Tools) => "Open in-game actions such as screenshot, dock mode and graphics filters.",
@@ -946,6 +985,11 @@ impl App {
                     .iter()
                     .map(|setting| ui::Row {
                         label: setting.label().into(),
+                        applies: match setting {
+                            AppSetting::LaunchLastGame => "Next time the app opens",
+                            AppSetting::ShortcutArtwork => "New shortcuts only",
+                            _ => "Applies now",
+                        },
                         value: setting.shown(&self.preferences),
                         help: setting.help(),
                         position: setting.position(&self.preferences),
@@ -955,7 +999,7 @@ impl App {
                 let eden = self.config.find_eden();
                 let name = eden.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
                 rows.push(ui::Row {
-                    label: "Eden AppImage".into(),
+                    label: "Eden AppImage".into(), applies: "",
                     value: name.unwrap_or_else(|| "Not found".into()),
                     help: "Select this row to browse for Eden's AppImage. Eden must be installed separately.",
                     position: None,
@@ -963,14 +1007,14 @@ impl App {
                 });
                 let value = if self.installing.is_some() { "Installing..." } else { self.frame_gen.label() };
                 rows.push(ui::Row {
-                    label: "Frame gen setup".into(),
+                    label: "Frame gen setup".into(), applies: "",
                     value: value.into(),
                     help: "Select to install or check LSFG. Follow the instructions to enable frame generation in Eden.",
                     position: None,
                     changed: false,
                 });
                 rows.push(ui::Row {
-                    label: "Audio setup".into(),
+                    label: "Audio setup".into(), applies: "",
                     value: "Output and test sound".into(),
                     help: "Select to choose an output device, play a test tone, or refresh the device list.",
                     position: None,
@@ -996,21 +1040,21 @@ impl App {
                 let position = selected_output.map(|i| (i, outputs.len()));
                 let rows = vec![
                     ui::Row {
-                        label: "Audio output".into(),
+                        label: "Audio output".into(), applies: "",
                         value: output_label,
                         help: "Choose the device for Eden Deck's interface sounds. Use left/right or the arrows to switch.",
                         position,
                         changed: false,
                     },
                     ui::Row {
-                        label: "Test sound".into(),
+                        label: "Test sound".into(), applies: "",
                         value: "Play test tone".into(),
                         help: "Select to play a short test tone through the chosen output, even if UI sounds are off.",
                         position: None,
                         changed: false,
                     },
                     ui::Row {
-                        label: "Refresh devices".into(),
+                        label: "Refresh devices".into(), applies: "",
                         value: format!("{} outputs", outputs.len().saturating_sub(1)),
                         help: "Select after connecting or disconnecting an audio device to reload the list.",
                         position: None,
@@ -1034,6 +1078,7 @@ impl App {
                         let known = !self.ini.is_empty();
                         ui::Row {
                             label: s.label.into(),
+                            applies: if framegen::is_frame_gen(s) { "Applies now" } else { "Needs game restart" },
                             value: if known { s.shown(self.value(i)) } else { "-".into() },
                             help: s.help(),
                             position: if known { s.position(self.value(i)) } else { None },
@@ -1049,9 +1094,19 @@ impl App {
                     let choices = Setup::choices(&self.config.eden_config_path());
                     rows.push(ui::Row {
                         label: "Button setup".into(),
+                        applies: "Needs game restart",
                         value: self.setup.label().into(),
                         help: "Choose automatic controller setup, leave Eden's current mapping unchanged, or load a saved profile.",
                         position: choices.iter().position(|c| *c == self.setup).map(|i| (i, choices.len())),
+                        changed: false,
+                    });
+                    let on = self.preferences.deck_gyro;
+                    rows.push(ui::Row {
+                        label: "Deck gyro (Gaming Mode)".into(),
+                        applies: "Needs game restart",
+                        value: if on { "On" } else { "Off" }.into(),
+                        help: "Lets Eden read the Deck's gyro with Steam Input on. Turn off if frame rate drops.",
+                        position: Some((usize::from(on), 2)),
                         changed: false,
                     });
                 }

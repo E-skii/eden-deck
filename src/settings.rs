@@ -20,8 +20,14 @@ macro_rules! setting {
 }
 
 /// The table holds the Settings tab, then Performance, then Controller.
-pub const PERFORMANCE_FROM: usize = 2;
-pub const CONTROLLER_FROM: usize = 14;
+pub const PERFORMANCE_FROM: usize = 1;
+pub const CONTROLLER_FROM: usize = 22;
+
+const SPEED_LIMIT: &str = "speed_limit";
+/// Not a stored number: Eden's speed limiter switched off.
+const UNLIMITED: &str = "unlimited";
+/// Eden ignores the speed limit while this is off.
+const USE_SPEED_LIMIT: Setting = setting!("", "Core", "use_speed_limit", "true", [("false", "Off"), ("true", "On")]);
 
 /// Not one of Eden's keys: whether A/B and X/Y follow their positions on the pad.
 const FACE_BUTTONS: &str = "face_buttons";
@@ -52,11 +58,11 @@ pub fn fsr_values(mode: &str, resolution: &'static str) -> (&'static str, &'stat
 
 // Values follow the enums in Eden's `common/settings`.
 pub const SETTINGS: &[Setting] = &[
-    setting!("Speed limit", "Core", "speed_limit", "100",
-        [("50", "50%"), ("75", "75%"), ("100", "100%"), ("150", "150%"), ("200", "200%")]),
     setting!("Volume", "Audio", "volume", "100",
         [("0", "0%"), ("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%"), ("125", "125%"), ("150", "150%")]),
     // Performance tab.
+    setting!("Speed limit", "Core", SPEED_LIMIT, "100",
+        [("50", "50%"), ("75", "75%"), ("100", "100%"), ("125", "125%"), ("150", "150%"), ("200", "200%"), (UNLIMITED, "Unlimited")]),
     setting!("FSR super resolution", "", FSR_MODE, "off",
         [("off", "Off"), ("native", "Native"), ("quality", "Quality"), ("performance", "Performance")]),
     setting!("Resolution", "Renderer", "resolution_setup", "3",
@@ -71,6 +77,15 @@ pub const SETTINGS: &[Setting] = &[
     setting!("GPU accuracy", "Renderer", "gpu_accuracy", "1", [("0", "Fast"), ("1", "Accurate")]),
     setting!("Async shaders", "Renderer", "use_asynchronous_shaders", "false", [("false", "Off"), ("true", "On")]),
     setting!("VRAM usage", "Renderer", "vram_usage_mode", "0", [("0", "Conservative"), ("1", "Aggressive")]),
+    setting!("CPU clock", "System", "fast_cpu_time", "0", [("0", "Normal"), ("1", "Boost"), ("2", "Overclock")]),
+    setting!("CPU accuracy", "Cpu", "cpu_accuracy", "0", [("0", "Auto"), ("1", "Accurate"), ("2", "Unsafe")]),
+    setting!("Multicore CPU", "Core", "use_multi_core", "true", [("false", "Off"), ("true", "On")]),
+    setting!("Disk shader cache", "Renderer", "use_disk_shader_cache", "true", [("false", "Off"), ("true", "On")]),
+    setting!("Anisotropic filtering", "Renderer", "max_anisotropy", "0",
+        [("0", "Auto"), ("1", "Default"), ("2", "2x"), ("3", "4x"), ("4", "8x"), ("5", "16x")]),
+    setting!("ASTC decoding", "Renderer", "accelerate_astc", "1", [("0", "CPU"), ("1", "GPU"), ("2", "CPU async")]),
+    setting!("ASTC recompression", "Renderer", "astc_recompression", "0", [("0", "Off"), ("1", "BC1"), ("2", "BC3")]),
+    setting!("Reactive flushing", "Renderer", "use_reactive_flushing", "true", [("false", "Off"), ("true", "On")]),
     setting!("Frame generation", framegen::SECTION, "multiplier", "1", [("1", "Off"), ("2", "2x"), ("3", "3x"), ("4", "4x")]),
     setting!("Frame gen detail", framegen::SECTION, "flow_scale", "0.75", [("0.5", "50%"), ("0.75", "75%"), ("1.0", "100%")]),
     // Controller tab, for player 1.
@@ -90,7 +105,15 @@ impl Setting {
 
     pub fn help(&self) -> &'static str {
         match self.key {
-            "speed_limit" => "Set game speed relative to normal. Higher limits can make gameplay unstable.",
+            SPEED_LIMIT => "100% is normal speed. Unlimited removes the cap. This does not add frames if the Deck is already struggling.",
+            "fast_cpu_time" => "Raise the emulated CPU clock. Can help some games; others may glitch.",
+            "cpu_accuracy" => "Auto suits most games. Unsafe can be faster but may crash or glitch.",
+            "use_multi_core" => "Run the emulated CPU cores in parallel. Leave on for performance.",
+            "use_disk_shader_cache" => "Keep compiled shaders between sessions to reduce repeat stutter. Leave on.",
+            "max_anisotropy" => "Sharpen textures seen at an angle. Higher values use more GPU.",
+            "accelerate_astc" => "Where ASTC textures are decoded. GPU is usual; CPU async may reduce stutter.",
+            "astc_recompression" => "Compress textures to save video memory, at some loss of quality.",
+            "use_reactive_flushing" => "Keeps CPU and GPU memory in step. Off can be faster but may break graphics.",
             "volume" => "Change Eden's game audio volume. This is separate from Eden Deck's interface sounds.",
             FSR_MODE => "Choose FSR scaling. Native uses 1x; Quality and Performance render at lower resolutions.",
             "resolution_setup" => "Set the game's render resolution. Lower values may improve performance but look softer.",
@@ -121,6 +144,9 @@ impl Setting {
     pub fn read<'a>(&self, ini: &'a str) -> &'a str {
         if self.key == FACE_BUTTONS {
             return face_buttons(ini);
+        }
+        if self.key == SPEED_LIMIT && USE_SPEED_LIMIT.read(ini) == "false" {
+            return UNLIMITED;
         }
         let value = self.stored(ini);
         // Eden writes some switches as numbers.
@@ -184,6 +210,16 @@ impl Setting {
             let current = face_buttons(ini);
             return if current == value || current == "unset" { ini.to_string() } else { swap_face_buttons(ini) };
         }
+        if self.key == SPEED_LIMIT {
+            if value == UNLIMITED {
+                return USE_SPEED_LIMIT.write(ini, "false");
+            }
+            return self.write_value(&USE_SPEED_LIMIT.write(ini, "true"), value);
+        }
+        self.write_value(ini, value)
+    }
+
+    fn write_value(&self, ini: &str, value: &str) -> String {
         let default_key = format!("{}\\default", self.key);
         let header = format!("[{}]", self.section);
         let added = [format!("{default_key}=false"), format!("{}={value}", self.key)];
@@ -472,6 +508,17 @@ mod tests {
         assert_eq!(fsr_values("off", "2"), ("3", "1"));
         assert_eq!(fsr_values("off", "6"), ("6", "1"));
         assert_eq!(fsr_mode("6", "6"), "custom");
+    }
+
+    #[test]
+    fn choosing_a_speed_turns_the_limiter_back_on() {
+        let speed = find(SPEED_LIMIT);
+        let off = "[Core]\nuse_speed_limit\\default=false\nuse_speed_limit=false\n";
+        assert_eq!(speed.read(off), UNLIMITED);
+        let half = speed.write(off, "50");
+        assert_eq!(speed.read(&half), "50");
+        assert!(half.contains("use_speed_limit=true\n") && !half.contains("use_speed_limit=false"));
+        assert_eq!(speed.read(&speed.write(&half, UNLIMITED)), UNLIMITED);
     }
 
     #[test]
